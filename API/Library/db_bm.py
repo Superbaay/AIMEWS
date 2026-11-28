@@ -55,6 +55,7 @@ indices = [
     ("readings", [("mission_number", ASCENDING), ("indice", ASCENDING)], False),
     ("alerts", [("number", ASCENDING)], True),
     ("alerts", [("date", DESCENDING)], False),
+    ("mission_plans", [("number", ASCENDING)], True),
 ]
 
 

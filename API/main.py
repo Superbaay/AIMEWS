@@ -17,6 +17,9 @@ from Routers_BM.camera_rt import router as camera_rt
 from Routers_BM import drone_ws_rt as drone_ws
 from Routers_BM.ota_rt import router as ota_rt
 from Routers_BM.mission_rt import router as mission_rt
+from pathlib import Path
+from Routers_BM import mapa_rt
+from Routers_BM.mission_plan_rt import router as mission_plan_rt
 from Library import db_bm
 from Library.escritor_bm import escritor_global, preparar_coleccion_telemetria
 
@@ -42,13 +45,20 @@ app.include_router(camera_rt)
 app.include_router(drone_ws.router)
 app.include_router(ota_rt)
 app.include_router(mission_rt)
+app.include_router(mapa_rt.router)
+app.include_router(mission_plan_rt)
+#Mapa offline (sitio_web/mapas, junto a API/): Range -> 206 para el .pmtiles, sin token (datos de OSM).
+#check_dir=False: la API arranca aunque la carpeta aún no exista (mientras tanto responde 404)
+app.mount("/mapas", mapa_rt.archivos_mapa(directory=Path(__file__).resolve().parent.parent / "sitio_web" / "mapas", check_dir=False), name="mapas")
 
 
 
 app.add_middleware(
     CORSMiddleware,
     #Subdominios de superbaay.org y superbaay.dev (el sitio se publica por el tunel en superbaay.dev)
-    allow_origin_regex=r"^https:\/\/([a-z0-9-]+\.)*superbaay\.(org|dev)$",
+    #y el sitio servido en cualquier puerto de esta PC (pruebas e2e del mapa en :5512, etc.). El JWT viaja
+    #en la cabecera Authorization, no en cookies, así que abrir los puertos locales no expone la sesión.
+    allow_origin_regex=r"^(https:\/\/([a-z0-9-]+\.)*superbaay\.(org|dev)|http:\/\/(127\.0\.0\.1|localhost)(:\d+)?)$",
     allow_origins=[
         "https://superbaay.org",
         "https://superbaay.dev",

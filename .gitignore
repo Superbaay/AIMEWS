@@ -36,3 +36,11 @@ API/ota_deploy_key.txt
 *.pem
 *.key
 *.bundle
+
+# Cachés de pytest (además del .gitignore interno que crea pytest)
+.pytest_cache/
+
+# Mapa offline: TODO lo de sitio_web/mapas lo genera SAMATI_mapas/datos/descargar_mapa.ps1
+# (pmtiles ~3.5 MB + fuentes/sprites ~11 MB en 770 archivos; se regenera en ~15 s)
+sitio_web/mapas/*
+!sitio_web/mapas/LEEME.md
