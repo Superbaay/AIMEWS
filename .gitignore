@@ -37,6 +37,9 @@ API/ota_deploy_key.txt
 *.key
 *.bundle
 
+# Prompts y notas personales para Claude Code (locales, no van al repo)
+pront.txt
+
 # Cachés de pytest (además del .gitignore interno que crea pytest)
 .pytest_cache/
 
