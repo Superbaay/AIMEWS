@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(sim_banco C)
+set(CMAKE_C_STANDARD 11)
+set(C ../components/control)
+add_executable(sim_banco sim_banco.c ${C}/actitud.c ${C}/pid.c ${C}/mezclador.c ${C}/controlador.c)
+target_include_directories(sim_banco PRIVATE ${C}/include)
+target_compile_definitions(sim_banco PRIVATE _USE_MATH_DEFINES)
+target_link_libraries(sim_banco m)

@@ -22,20 +22,30 @@ Protocolo del dron
         {"tipo": "mision", "evento": ..., ...}                  eventos de la misión
         {"tipo": "ota", "estado": "descargando|instalado|error|confirmado", "porcentaje"?, ...}
            avance de una actualización (la manda POST /ota/deploy, ver ota_rt.py)
+        {"tipo": "empuje", "us": [1100..1800], "gramos": [[8 números] x 4], "valida", "comun_g",
+         "guardado", "error"}   tras "empuje_guardar" o "empuje_leer" (dron v1 mejorado, v1m_01;
+           ver enbedded/Dron/PROTOCOLO.md §2.4). La API no lo revisa: solo lo reenvía.
        Todo se reenvía a los paneles con "machine" añadido. Otro "tipo" se descarta.
-       El firmware real (enlace_api.c) solo manda estado_dron, telemetria y autoprueba.
+       El firmware del ejemplo (Examples/Dron_telemetria_ws) solo manda estado_dron, telemetria y
+       autoprueba; el del dron v1 mejorado (enbedded/Dron) también pid y empuje.
     4. La API le reenvía lo que manda el panel ("from" = usuario del panel):
         {"tipo": "comando", "action": "armar", "from": "superbaay"}
         {"tipo": "comando", "action": "modo", "modo": "altitud", "from": ...}
         {"tipo": "comando", "action": "pid", "pid": {"alabeo": {"kp": 1, "ki": 0, "kd": 0.1}, ...}, "from": ...}
+        {"tipo": "comando", "action": "probar_motor", "motor": 2, "us": 1200, "from": ...}
+        {"tipo": "comando", "action": "calibrar_esc", "paso": "max|min|fin", "from": ...}
+        {"tipo": "comando", "action": "empuje_guardar", "tabla_empuje": [[8 gramos] x 4], "from": ...}
+        {"tipo": "comando", "action": "empuje_leer", "from": ...}
         {"tipo": "comando", "action": "iniciar_mision", "from": ...,
          "mision": {"tipo": "seco|inundado", "coordinates_list": [{"latitude", "longitude", "altitude"?}],
                     "demostracion": bool}}
         {"tipo": "control", "action": "movimiento", "from": ...,
          "ejes": {"potencia", "guinada", "cabeceo", "alabeo"}}      palancas a 10 Hz, de -1 a 1
        "tipo" va siempre primero: el lector del firmware busca la primera clave "tipo".
-       El dron ignora las acciones y tipos que no conoce (el firmware solo atiende
-       iniciar_autoprueba y cero_altura, y no lee mensajes de 512 bytes o más).
+       El dron ignora las acciones y tipos que no conoce (el firmware del ejemplo solo atiende
+       iniciar_autoprueba y cero_altura, y no lee mensajes de 512 bytes o más; el del dron v1
+       mejorado lee hasta 1024 bytes: un empuje_guardar completo ocupa ~250 bytes con gramos
+       de un decimal y ~730 en el peor caso de decimales, ver tests/test_dron_v1m.py).
 
 Protocolo del panel (sitio_web/panel_control/main.js y Control_dron/main.js)
 ---------------------------------------------------------------------------
@@ -45,15 +55,21 @@ Protocolo del panel (sitio_web/panel_control/main.js y Control_dron/main.js)
        un token inválido o un rol que no sea 4 / O5-1, recibe {"message": "Unauthorized"}
        y se cierra con 1008. Si sirve, recibe {"message": "Password received"}.
     3. Recibe lo que manda el dron: estado_dron, telemetria, autoprueba (con "machine").
-    3b. También recibe "pid" y "mision" del dron (con "machine").
+    3b. También recibe "pid", "mision" y "empuje" del dron (con "machine").
     4. Manda {"tipo": "comando", "action": <drone_actions>, "machine": "kanan_01", ...campos}
        y recibe la respuesta {"tipo": "comando", "action": ..., "api_response": {"message": ...}}.
        "machine" es obligatorio ("Falta machine") salvo en broadcast_actions
        (iniciar_autoprueba, cero_altura), que sin él van a todos los drones.
        Una acción que el dron no declaró responde "El dron <nombre> no admite <acción>"
        y no se reenvía.
-       Campos que se reenvían (lista blanca, ver command_fields): "modo", "pid", "mision".
-       Si un campo no tiene la forma esperada, el comando no se reenvía y api_response lo dice.
+       Campos que se reenvían (lista blanca, ver command_fields): "modo", "pid", "mision",
+       "motor" (int 1..4), "us" (int 1000..2000), "paso" (max|min|fin) y "tabla_empuje"
+       (4 listas de 8 números finitos en [0, 5000]).
+       Si un campo no tiene la forma esperada, el comando no se reenvía y api_response lo dice
+       ("Invalid fields: ..."). probar_motor exige motor y us, calibrar_esc exige paso y
+       empuje_guardar exige tabla_empuje (required_fields): sin ellos tampoco se reenvían.
+       Las acciones del banco (probar_motor, calibrar_esc, empuje_guardar, empuje_leer) mueven
+       motores o escriben la NVS del dron: NUNCA son broadcast, siempre llevan "machine".
     5. Manda {"tipo": "control", "action": "movimiento", "ejes": {...}, "machine": "kanan_01"}
        a 10 Hz. Se reenvía SOLO al dron indicado ("machine" obligatorio) y SIN respuesta
        por paquete. Más de max_control_hz paquetes por segundo y panel se descartan en silencio. Solo si el paquete es inválido (ejes fuera de [-1, 1], falta un eje,
@@ -98,7 +114,7 @@ router = APIRouter(
 
 auth_timeout_s = ws_bm.auth_timeout_s
 max_message_bytes = 8 * 1024                # una telemetría ronda 700 bytes
-drone_types = {"estado_dron", "telemetria", "autoprueba", "pid", "mision", "ota"}
+drone_types = {"estado_dron", "telemetria", "autoprueba", "pid", "mision", "ota", "empuje"}
 #Acciones del panel (copia de ACCIONES_PANEL de simulador/contratos.py + abortar_mision; la API
 #no importa del simulador). Cualquier otra se rechaza en el panel. El firmware real solo
 #atiende iniciar_autoprueba y cero_altura e ignora en silencio el resto
@@ -107,6 +123,9 @@ drone_actions = {
     "regresar_casa", "paro_emergencia", "modo", "pid", "pid_leer",
     "iniciar_autoprueba", "cero_altura",
     "iniciar_mision", "abortar_mision",
+    #Banco del dron v1 mejorado (enbedded/Dron/PROTOCOLO.md §3-§4). No van en broadcast_actions:
+    #un probar_motor que llegara a todos los drones haría girar motores que nadie está mirando
+    "probar_motor", "calibrar_esc", "empuje_guardar", "empuje_leer",
 }
 #Lo único que entiende el firmware real (enlace_api.c): se asume si el dron no declara "acciones"
 firmware_actions = frozenset({"iniciar_autoprueba", "cero_altura"})
@@ -118,6 +137,20 @@ pid_gains = ("kp", "ki", "kd")
 max_pid_axes = 8
 max_name_len = 32                           # modo y nombres de eje del PID
 mision_types = {"seco", "inundado"}
+#Banco (PROTOCOLO.md §3). Los límites del firmware (tope de 1500 us en probar_motor, banco y
+#DESARMADO) los vuelve a aplicar el dron: la API solo rechaza lo que ningún dron debe recibir
+motor_range = (1, 4)                        # M1..M4 (contratos.h §3)
+us_range = (1000, 2000)                     # pulso de ESC en microsegundos
+calibration_steps = ("max", "min", "fin")
+thrust_motors = 4
+thrust_points = 8                           # EMPUJE_US_TABLA: 1100, 1200, ..., 1800 us
+max_thrust_g = 5000                         # gramos por punto (PROTOCOLO §4); el plan estima ~500 g por motor, 5 kg ya es un error de captura
+#Campos sin los que la acción no tiene sentido: sin ellos ni se reenvía
+required_fields = {
+    "probar_motor": ("motor", "us"),
+    "calibrar_esc": ("paso",),
+    "empuje_guardar": ("tabla_empuje",),
+}
 role_check_s = 10                           # cada cuánto se revisa el rol de un panel que solo mueve palancas
 
 
@@ -176,9 +209,39 @@ def check_mision(mision) -> dict:
     return clean
 
 
-def command_fields(info: dict) -> dict:
+def is_int(value) -> bool:
+    """int de verdad: ni bool (True == 1 en Python) ni float (1.0 o 1.5 no son un motor)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def check_int_range(name: str, value, low: int, high: int) -> int:
+    if not is_int(value) or not low <= value <= high:
+        raise ValueError(f"{name} must be an integer between {low} and {high}")
+    return value
+
+
+def check_thrust_table(table) -> list:
+    """tabla_empuje: 4 listas (M1..M4) de 8 números finitos en [0, max_thrust_g] (gramos en
+    1100..1800 us). Devuelve una copia limpia o lanza ValueError."""
+    if not isinstance(table, list) or len(table) != thrust_motors:
+        raise ValueError(f"tabla_empuje must be a list of {thrust_motors} lists (M1..M4)")
+    clean = []
+    for index, row in enumerate(table, start=1):
+        if not isinstance(row, list) or len(row) != thrust_points:
+            raise ValueError(f"tabla_empuje M{index} must have {thrust_points} numbers")
+        if not all(is_number(grams) and 0 <= grams <= max_thrust_g for grams in row):
+            raise ValueError(f"tabla_empuje M{index} values must be numbers between 0 and {max_thrust_g}")
+        clean.append(list(row))
+    return clean
+
+
+def command_fields(info: dict, action: str | None = None) -> dict:
     """Campos extra de un comando del panel que se reenvían al dron (lista blanca).
-    Lo que no está en la lista se descarta; lo que está con mala forma lanza ValueError."""
+    Lo que no está en la lista se descarta; lo que está con mala forma lanza ValueError.
+    Con action, además exige los required_fields de esa acción."""
+    missing = [name for name in required_fields.get(action, ()) if name not in info]
+    if missing:
+        raise ValueError(f"{action} requires {' and '.join(missing)}")
     fields = {}
     if "modo" in info:
         if not isinstance(info["modo"], str) or not 0 < len(info["modo"]) <= max_name_len:
@@ -188,6 +251,16 @@ def command_fields(info: dict) -> dict:
         fields["pid"] = check_pid(info["pid"])
     if "mision" in info:
         fields["mision"] = check_mision(info["mision"])
+    if "motor" in info:
+        fields["motor"] = check_int_range("motor", info["motor"], *motor_range)
+    if "us" in info:
+        fields["us"] = check_int_range("us", info["us"], *us_range)
+    if "paso" in info:
+        if info["paso"] not in calibration_steps:
+            raise ValueError("paso must be max, min or fin")
+        fields["paso"] = info["paso"]
+    if "tabla_empuje" in info:
+        fields["tabla_empuje"] = check_thrust_table(info["tabla_empuje"])
     if len(json.dumps(fields)) > max_message_bytes:
         raise ValueError("fields too large")
     return fields
@@ -337,7 +410,7 @@ class connection_manager:
     async def send_command(self, action: str, sender: str, machine: str | None = None,
                            fields: dict | None = None) -> int:
         """Reenvía un comando del panel. Devuelve a cuántos drones llegó.
-        fields: campos ya validados por command_fields (modo, pid, mision)."""
+        fields: campos ya validados por command_fields (modo, pid, mision, motor, us, paso, tabla_empuje)."""
         targets = [d for d in self.drones.values() if machine in (None, d.name) and action in d.actions]
         #"tipo" primero: el firmware busca la primera aparición de "tipo" (la misión trae otro dentro)
         command = {"tipo": "comando", "action": action, "from": sender, **(fields or {})}
@@ -528,7 +601,7 @@ async def panel_command(user: dict, info: dict, action) -> str:
             or machine is not None and (not isinstance(machine, str) or not machine):
         return "Falta machine"
     try:
-        fields = command_fields(info)
+        fields = command_fields(info, action)
     except ValueError as error:
         return f"Invalid fields: {error}"
     drone = manager.drones.get(machine) if machine is not None else None

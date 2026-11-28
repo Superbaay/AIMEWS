@@ -1,0 +1,84 @@
+menu "Dron SAMATI v1 mejorado"
+
+    config DRON_WIFI_SSID
+        string "Nombre de la red WiFi (SSID)"
+        default "mi_red"
+
+    config DRON_WIFI_PASSWORD
+        string "Contraseña de la red WiFi"
+        default "mi_clave"
+
+    config DRON_WIFI_SSID_2
+        string "Segunda red WiFi (opcional, p. ej. hotspot del teléfono)"
+        default ""
+        help
+            Si se llena, el dron escanea antes de cada intento y se conecta a la
+            red conocida que encuentre (la de mejor señal si están las dos).
+            El ESP32-S3 solo tiene radio de 2.4 GHz: el hotspot debe estar en 2.4 GHz.
+
+    config DRON_WIFI_PASSWORD_2
+        string "Contraseña de la segunda red"
+        default ""
+
+    config DRON_API_HOST
+        string "IP o dominio de la API (FastAPI)"
+        default "api.superbaay.dev"
+        help
+            Por defecto la API publicada por el túnel de Cloudflare. Para una PC
+            de la red local pon su IP, desactiva TLS y usa el puerto de uvicorn
+            (arrancado con --host 0.0.0.0).
+
+    config DRON_API_TLS
+        bool "Conectar con TLS (https:// y wss://)"
+        default y
+
+    config DRON_API_PORT
+        int "Puerto de la API"
+        default 443 if DRON_API_TLS
+        default 8001
+
+    config DRON_MACHINE_NAME
+        string "Nombre de la máquina registrada en la API"
+        default "v1m_01"
+
+    config DRON_MACHINE_PASSWORD
+        string "Contraseña de la máquina"
+        default ""
+
+    config DRON_TELEMETRIA_HZ
+        int "Mensajes de telemetría por segundo hacia el panel"
+        range 1 50
+        default 10
+        help
+            El IMU y el lazo de vuelo corren a 1000 Hz; esto es solo cuántas
+            veces por segundo se manda el último estado al panel.
+
+    config DRON_ESC_HZ
+        int "Frecuencia de la señal a los ESC (Hz)"
+        range 50 400
+        default 50
+        help
+            50 Hz lo entiende cualquier ESC de servo. Si el firmware de tus ESC
+            lo admite (se comprueba en la Fase 2, SIN hélices), súbelo a 400:
+            el ESC recibe correcciones 8 veces más seguido. El ancho del pulso
+            (1000-2000 us) no cambia; solo cada cuánto se repite.
+
+    config DRON_SIN_SALIDAS
+        bool "Banco SIN ESC: no sacar pulsos ni LED por ningún pin"
+        default n
+        help
+            Para probar el firmware en una placa que tiene OTROS módulos cableados
+            en los pines de los ESC (p. ej. la placa de Dron_telemetria_ws, con el
+            LiDAR en GPIO6/7). El lazo de vuelo calcula motores_us igual (sirve para
+            la prueba de signos 7.1-c, que es SIN ESC), pero el LEDC y el LED no se
+            configuran: los pines quedan como entradas y no hay choque eléctrico.
+            NUNCA activarlo en el dron con ESC conectados.
+
+    config DRON_BATERIA_ADC
+        bool "Medir el voltaje de batería (divisor en GPIO1, ver pines.h)"
+        default y
+        help
+            Desactívalo si aún no soldaste el divisor: el pin flotaría y el
+            voltaje leído sería basura.
+
+endmenu

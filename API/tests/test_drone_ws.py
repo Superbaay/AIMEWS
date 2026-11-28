@@ -19,6 +19,9 @@ acciones_panel = {
     "armar", "desarmar", "despegar", "aterrizar", "mantener_posicion",
     "regresar_casa", "paro_emergencia", "modo", "pid", "pid_leer",
     "iniciar_autoprueba", "cero_altura", "iniciar_mision", "abortar_mision",
+    # Banco del dron v1 mejorado (enbedded/Dron/PROTOCOLO.md §4). El simulador no las
+    # declara: simula el dron grande, que no tiene modo banco.
+    "probar_motor", "calibrar_esc", "empuje_guardar", "empuje_leer",
 }
 pid_ejemplo = {eje: {"kp": 1.2, "ki": 0.05, "kd": 0.3} for eje in ("alabeo", "cabeceo", "guinada", "altitud")}
 mision_ejemplo = {
@@ -138,7 +141,8 @@ def test_panel_rol_insuficiente(cliente):
 # ---------------------------------------------------------------------------
 # Comandos panel -> dron
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("accion", sorted(acciones_panel - {"modo", "pid", "iniciar_mision"}))
+@pytest.mark.parametrize("accion", sorted(acciones_panel - {"modo", "pid", "iniciar_mision",
+                                                   "probar_motor", "calibrar_esc", "empuje_guardar"}))
 def test_reenvio_acciones_simples(cliente, token_maquina, token_panel, accion):
     with conectar_dron(cliente, token_maquina) as dron, conectar_panel(cliente, token_panel) as panel:
         respuesta = comando(panel, accion)
@@ -151,6 +155,9 @@ def test_reenvio_acciones_simples(cliente, token_maquina, token_panel, accion):
     ("modo", {"modo": "altitud"}),
     ("pid", {"pid": pid_ejemplo}),
     ("iniciar_mision", {"mision": mision_ejemplo}),
+    ("probar_motor", {"motor": 2, "us": 1200}),
+    ("calibrar_esc", {"paso": "max"}),
+    ("empuje_guardar", {"tabla_empuje": [[100.0 * (i + 1) for i in range(8)] for _ in range(4)]}),
 ])
 def test_reenvio_acciones_con_campos(cliente, token_maquina, token_panel, accion, campos):
     with conectar_dron(cliente, token_maquina) as dron, conectar_panel(cliente, token_panel) as panel:
