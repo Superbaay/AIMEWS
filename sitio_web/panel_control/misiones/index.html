@@ -8,9 +8,11 @@
   <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="../../styless.css?v=3">
   <link rel="stylesheet" href="../styless.css?v=8">
-  <link rel="stylesheet" href="styless.css?v=1">
+  <link rel="stylesheet" href="../../vendor/maplibre-gl@6.18.0/maplibre-gl.css">
+  <link rel="stylesheet" href="../mapa_samati.css?v=1">
+  <link rel="stylesheet" href="styless.css?v=3">
 </head>
-<body class="pagina_panel">
+<body class="pagina_panel pagina_misiones">
 
   <header class="barra_navegacion barra_navegacion_panel">
     <div class="barra_navegacion_interior">
@@ -35,62 +37,183 @@
     <aside class="barra_lateral"><!-- El menú lo construye sesion_panel.js (construir_barra_lateral) --></aside>
 
     <main class="panel_contenido">
-      <section class="vista_panel">
-        <div class="encabezado_panel revelar" style="--retraso:0ms">
-          <div class="encabezado_panel_titulos">
-            <h1 class="titulo_panel">Misiones y alertas</h1>
+      <h1 class="solo_lectores">Misiones, rutas y alertas</h1>
+
+      <!-- La API (mission_rt.py) pide nivel 3 para consultar y nivel 4 para atender alertas y guardar rutas -->
+      <article class="tarjeta_componente tarjeta_panel" id="aviso_permisos" hidden>
+        <span class="etiqueta_mono">Acceso restringido</span>
+        <h2 class="titulo_tarjeta">Tu rol no permite ver misiones ni alertas.</h2>
+      </article>
+
+      <!-- Tablero: el mapa manda; a la derecha las secciones Rutas, Misiones y Alertas -->
+      <section class="tablero_misiones" id="contenido_misiones" aria-label="Mapa y secciones de misiones">
+
+        <!-- Mapa: zonas de GET /mapa/zonas, rutas y editor (contrato docs/mapa/contratos_mapa.md §2.1, §2.2 y §3) -->
+        <div class="tablero_mapa revelar" style="--retraso:0ms" id="tarjeta_mapa_alertas">
+          <div class="mapa_marco">
+            <div class="mapa_alertas_contenedor" id="mapa_alertas" role="region" aria-label="Mapa de alertas y rutas"></div>
+
+            <div class="mapa_leyenda" aria-labelledby="titulo_mapa_alertas">
+              <span class="etiqueta_mono" id="titulo_mapa_alertas">Alertas pendientes</span>
+              <span class="mapa_leyenda_resumen" id="resumen_mapa" role="status" aria-live="polite">Cargando zonas…</span>
+              <ul class="leyenda_profundidad" aria-label="Color de cada zona según la profundidad del agua">
+                <li class="leyenda_profundidad_item"><span class="leyenda_profundidad_muestra leyenda_profundidad_baja" aria-hidden="true"></span>Menos de 30 cm</li>
+                <li class="leyenda_profundidad_item"><span class="leyenda_profundidad_muestra leyenda_profundidad_media" aria-hidden="true"></span>30 a 60 cm</li>
+                <li class="leyenda_profundidad_item"><span class="leyenda_profundidad_muestra leyenda_profundidad_alta" aria-hidden="true"></span>60 cm o más</li>
+                <li class="leyenda_profundidad_item"><span class="leyenda_profundidad_ruta" aria-hidden="true"></span>Ruta</li>
+              </ul>
+            </div>
+
+            <!-- Avisos del mapa: ruta dibujada y ayuda del editor -->
+            <div class="mapa_avisos">
+              <div class="mapa_aviso" id="chip_ruta" hidden>
+                <span class="mapa_aviso_texto" id="nota_ruta" role="status" aria-live="polite"></span>
+                <button type="button" class="boton_texto" id="boton_quitar_ruta">Quitar</button>
+              </div>
+              <p class="mapa_aviso mapa_aviso_editor" id="aviso_editor" role="status" aria-live="polite" hidden></p>
+            </div>
           </div>
-          <div class="encabezado_panel_meta">
-            <span class="etiqueta_pequena">Alertas pendientes</span>
-            <span class="numero_mono" id="total_pendientes">—</span>
-          </div>
+
+          <!-- Detalle de la zona elegida (alerta, foto, atender o descartar) -->
+          <div class="tarjeta_mision detalle_zona" id="detalle_zona" aria-live="polite" hidden></div>
         </div>
 
-        <!-- La API (mission_rt.py) pide nivel 3 para consultar y nivel 4 para atender alertas -->
-        <article class="tarjeta_componente tarjeta_panel" id="aviso_permisos" hidden>
-          <span class="etiqueta_mono">Acceso restringido</span>
-          <h2 class="titulo_tarjeta">Tu rol no permite ver misiones ni alertas.</h2>
-        </article>
-
-        <div class="cuadricula_gestion" id="contenido_misiones">
-          <article class="tarjeta_componente tarjeta_panel revelar" style="--retraso:60ms">
-            <div class="tarjeta_componente_cabecera">
-              <span class="etiqueta_mono">Alertas</span>
-              <select id="filtro_alertas" class="campo_entrada filtro_compacto" aria-label="Filtrar alertas">
-                <option value="pendiente">Pendientes</option>
-                <option value="">Todas</option>
-                <option value="atendida">Atendidas</option>
-                <option value="descartada">Descartadas</option>
-              </select>
-            </div>
-            <p class="estado_lista" id="estado_alertas">Cargando alertas…</p>
-            <ul class="lista_misiones" id="lista_alertas"></ul>
-          </article>
-
-          <article class="tarjeta_componente tarjeta_panel revelar" style="--retraso:120ms">
-            <div class="tarjeta_componente_cabecera">
-              <span class="etiqueta_mono">Misiones</span>
-              <span class="etiqueta_pequena">Más recientes primero</span>
-            </div>
-            <p class="estado_lista" id="estado_misiones">Cargando misiones…</p>
-            <ul class="lista_misiones" id="lista_misiones"></ul>
-          </article>
-        </div>
-
-        <article class="tarjeta_componente tarjeta_panel" id="detalle_mision" hidden>
-          <div class="tarjeta_componente_cabecera">
-            <span class="etiqueta_mono" id="detalle_titulo">Misión</span>
-            <button type="button" class="boton_acceso" id="boton_cerrar_detalle">Cerrar</button>
+        <aside class="tablero_lateral revelar" style="--retraso:60ms" aria-label="Rutas, misiones y alertas">
+          <div class="pestanas_misiones" role="tablist" aria-label="Secciones">
+            <button type="button" class="pestana_misiones" role="tab" id="pestana_rutas" aria-selected="true" aria-controls="panel_rutas">Rutas</button>
+            <button type="button" class="pestana_misiones" role="tab" id="pestana_misiones" aria-selected="false" aria-controls="panel_misiones" tabindex="-1">Misiones</button>
+            <button type="button" class="pestana_misiones" role="tab" id="pestana_alertas" aria-selected="false" aria-controls="panel_alertas" tabindex="-1">
+              Alertas<span class="contador_pestana" id="total_pendientes" aria-label="alertas pendientes">—</span>
+            </button>
           </div>
-          <p class="tarjeta_mision_detalle" id="detalle_meta"></p>
-          <div class="tabla_envoltura">
-            <table class="tabla_lecturas">
-              <thead id="detalle_cabecera"></thead>
-              <tbody id="detalle_cuerpo"></tbody>
-            </table>
-          </div>
-          <p class="nota_resultado" id="detalle_nota"></p>
-        </article>
+
+          <!-- ===== Rutas: planes de misión (GET/POST/DELETE /mission_plans, contrato §2.2) ===== -->
+          <section class="panel_misiones" id="panel_rutas" role="tabpanel" aria-labelledby="pestana_rutas">
+            <div class="vista_seccion" id="vista_lista_rutas">
+              <div class="cabecera_seccion">
+                <div class="cabecera_seccion_textos">
+                  <span class="etiqueta_mono">Rutas guardadas</span>
+                  <span class="etiqueta_pequena">Planes de misión</span>
+                </div>
+                <button type="button" class="boton_acceso boton_compacto" id="boton_nueva_ruta">Nueva ruta</button>
+              </div>
+              <p class="nota_resultado" id="resultado_rutas" role="status" aria-live="polite"></p>
+              <p class="estado_lista" id="estado_rutas">Cargando rutas…</p>
+              <ul class="lista_misiones" id="lista_rutas"></ul>
+              <!-- Guía corta mientras no hay rutas guardadas -->
+              <ol class="guia_rutas" id="guia_rutas" hidden>
+                <li class="guia_rutas_paso"><span class="guia_rutas_numero">1</span><span>Pulsa <strong>Nueva ruta</strong> y haz clic en el mapa para fijar el home.</span></li>
+                <li class="guia_rutas_paso"><span class="guia_rutas_numero">2</span><span>Agrega de 3 a 50 waypoints con clics; arrastra para moverlos y usa clic derecho para borrarlos.</span></li>
+                <li class="guia_rutas_paso"><span class="guia_rutas_numero">3</span><span>Ajusta la altitud, revisa que nada quede en rojo (geocerca de 8 km) y guárdala con un nombre.</span></li>
+              </ol>
+              <p class="nota_volar">Para volar la ruta, ábrela en <a href="../Control_dron/">Control del dron → Mapa</a>.</p>
+            </div>
+
+            <!-- Editor: el mapa se vuelve editable (capa_waypoints_dibujar con editable: true) -->
+            <div class="vista_seccion editor_ruta" id="vista_editor_ruta" hidden>
+              <div class="cabecera_seccion">
+                <div class="cabecera_seccion_textos">
+                  <span class="etiqueta_mono" id="titulo_editor">Nueva ruta</span>
+                  <span class="etiqueta_pequena" id="insignia_geocerca">Geocerca 8 km · máx. 122 m</span>
+                </div>
+                <button type="button" class="boton_texto" id="boton_cerrar_editor">Cerrar editor</button>
+              </div>
+
+              <div class="bloque_home">
+                <div class="bloque_home_textos">
+                  <span class="campo_etiqueta">Home</span>
+                  <span class="numero_mono" id="texto_home">Sin home</span>
+                </div>
+                <button type="button" class="boton_acceso boton_compacto" id="boton_fijar_home" aria-pressed="false">Fijar home</button>
+              </div>
+
+              <div class="fila_altitud">
+                <label for="campo_altitud_defecto" class="campo_etiqueta">Altitud por defecto (m)</label>
+                <input type="number" id="campo_altitud_defecto" class="campo_entrada campo_numero" min="0.5" max="122" step="0.5" value="12" autocomplete="off">
+                <button type="button" class="boton_texto" id="boton_altitud_todos">Aplicar a todos</button>
+              </div>
+
+              <div class="tabla_waypoints_envoltura">
+                <table class="tabla_waypoints">
+                  <thead>
+                    <tr><th scope="col">#</th><th scope="col">Latitud</th><th scope="col">Longitud</th><th scope="col">Alt. m</th><th scope="col">Al home</th><th scope="col"><span class="solo_lectores">Quitar</span></th></tr>
+                  </thead>
+                  <tbody id="tabla_waypoints_cuerpo"></tbody>
+                </table>
+                <p class="tabla_waypoints_vacia" id="tabla_waypoints_vacia">Sin waypoints. Haz clic en el mapa para agregarlos.</p>
+              </div>
+              <div class="resumen_ruta">
+                <p class="resumen_ruta_texto" id="resumen_ruta" role="status" aria-live="polite"></p>
+                <button type="button" class="boton_texto" id="boton_vaciar_ruta">Vaciar</button>
+              </div>
+              <ul class="lista_errores_plan" id="lista_errores_ruta" aria-live="polite"></ul>
+
+              <div class="fila_guardar_ruta">
+                <label for="campo_nombre_ruta" class="campo_etiqueta">Nombre de la ruta</label>
+                <input type="text" id="campo_nombre_ruta" class="campo_entrada" maxlength="80" placeholder="Av. Kabah seco" autocomplete="off">
+                <button type="button" class="boton_primario" id="boton_guardar_ruta" disabled>
+                  <span class="indicador_carga"></span>
+                  <span>Guardar ruta</span>
+                </button>
+              </div>
+              <p class="motivo_guardar" id="motivo_guardar" role="status" aria-live="polite"></p>
+              <p class="nota_resultado" id="resultado_editor" role="status" aria-live="polite"></p>
+              <p class="nota_volar">Para volar la ruta, ábrela en <a href="../Control_dron/">Control del dron → Mapa</a>.</p>
+            </div>
+          </section>
+
+          <!-- ===== Misiones: nacen cuando Control del dron manda iniciar_mision ===== -->
+          <section class="panel_misiones" id="panel_misiones" role="tabpanel" aria-labelledby="pestana_misiones" hidden>
+            <div class="vista_seccion" id="vista_lista_misiones">
+              <div class="cabecera_seccion">
+                <div class="cabecera_seccion_textos">
+                  <span class="etiqueta_mono">Misiones</span>
+                  <span class="etiqueta_pequena">Más recientes primero</span>
+                </div>
+              </div>
+              <p class="estado_lista" id="estado_misiones">Cargando misiones…</p>
+              <ul class="lista_misiones" id="lista_misiones"></ul>
+            </div>
+
+            <div class="vista_seccion" id="detalle_mision" hidden>
+              <div class="cabecera_seccion">
+                <div class="cabecera_seccion_textos">
+                  <span class="etiqueta_mono" id="detalle_titulo">Misión</span>
+                  <span class="etiqueta_pequena">Lecturas por waypoint</span>
+                </div>
+                <button type="button" class="boton_texto" id="boton_cerrar_detalle">Volver a misiones</button>
+              </div>
+              <p class="tarjeta_mision_detalle" id="detalle_meta"></p>
+              <div class="tabla_envoltura">
+                <table class="tabla_lecturas">
+                  <thead id="detalle_cabecera"></thead>
+                  <tbody id="detalle_cuerpo"></tbody>
+                </table>
+              </div>
+              <p class="nota_resultado" id="detalle_nota"></p>
+            </div>
+          </section>
+
+          <!-- ===== Alertas ===== -->
+          <section class="panel_misiones" id="panel_alertas" role="tabpanel" aria-labelledby="pestana_alertas" hidden>
+            <div class="vista_seccion">
+              <div class="cabecera_seccion">
+                <div class="cabecera_seccion_textos">
+                  <span class="etiqueta_mono">Alertas</span>
+                  <span class="etiqueta_pequena">Con foto de la ESP32-CAM</span>
+                </div>
+                <select id="filtro_alertas" class="campo_entrada filtro_compacto" aria-label="Filtrar alertas">
+                  <option value="pendiente">Pendientes</option>
+                  <option value="">Todas</option>
+                  <option value="atendida">Atendidas</option>
+                  <option value="descartada">Descartadas</option>
+                </select>
+              </div>
+              <p class="estado_lista" id="estado_alertas">Cargando alertas…</p>
+              <ul class="lista_misiones" id="lista_alertas"></ul>
+            </div>
+          </section>
+        </aside>
       </section>
     </main>
   </div>
@@ -100,8 +223,13 @@
     <button type="button" class="boton_acceso" id="boton_cerrar_foto">Cerrar</button>
   </dialog>
 
+  <!-- Orden de carga del mapa: ver el encabezado de ../mapa_samati.js; plan_mision.js después de sesion_panel.js y mapa_samati.js -->
+  <script src="../../vendor/pmtiles@4.5.0/pmtiles.js"></script>
+  <script src="../../vendor/protomaps-basemaps@5.7.2/basemaps.js"></script>
   <script src="../../main.js?v=7"></script>
   <script src="../sesion_panel.js?v=9"></script>
-  <script src="main.js?v=1"></script>
+  <script src="../mapa_samati.js?v=2"></script>
+  <script src="../plan_mision.js?v=2"></script>
+  <script src="main.js?v=4"></script>
 </body>
 </html>

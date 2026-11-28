@@ -8,7 +8,9 @@
   <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="../../styless.css?v=3">
   <link rel="stylesheet" href="../styless.css?v=8">
-  <link rel="stylesheet" href="styless.css?v=7">
+  <link rel="stylesheet" href="../../vendor/maplibre-gl@6.18.0/maplibre-gl.css">
+  <link rel="stylesheet" href="../mapa_samati.css?v=1">
+  <link rel="stylesheet" href="styless.css?v=11">
 </head>
 <body class="pagina_panel">
 
@@ -101,6 +103,12 @@
                   </div>
                 </div>
 
+                <!-- En pantalla completa solo se ve el marco: el PARO tiene que estar también aquí dentro -->
+                <button type="button" class="boton_paro boton_paro_pantalla" id="boton_paro_pantalla" data-paro
+                        title="Corta los motores al instante (1000 µs). Tecla: barra espaciadora.">
+                  <span class="boton_paro_texto">PARO</span>
+                </button>
+
                 <!-- Solo visible en pantalla completa: la barra de botones queda fuera del marco -->
                 <button type="button" class="boton_salir_pantalla" id="boton_salir_pantalla">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h5V4M20 9h-5V4M4 15h5v5M20 15h-5v5"></path></svg>
@@ -185,19 +193,56 @@
                 </div>
               </details>
             </article>
+
+          <!-- ===== Estado del vuelo (dron v1 mejorado) =====
+               Junto al vídeo (telemetría que se mira en todas las pestañas). Solo aparece cuando la telemetría trae "vuelo" (PROTOCOLO.md §2.2); el dron grande no lo manda -->
+          <article class="tarjeta_componente tarjeta_panel tarjeta_estado_vuelo" id="tarjeta_estado_vuelo" hidden>
+            <div class="tarjeta_componente_cabecera">
+              <span class="etiqueta_mono">Estado del vuelo</span>
+              <span class="insignia_estado_vuelo" id="insignia_estado_vuelo" role="status" aria-live="polite">—</span>
+            </div>
+            <dl class="datos_vuelo">
+              <div class="dato_vuelo"><dt>Failsafe</dt><dd class="numero_mono" id="dato_failsafe">—</dd></div>
+              <div class="dato_vuelo"><dt>Sin control</dt><dd class="numero_mono" id="dato_sin_control">—</dd></div>
+              <div class="dato_vuelo"><dt>Batería</dt><dd class="numero_mono" id="dato_voltaje">—</dd></div>
+              <div class="dato_vuelo"><dt>Por celda</dt><dd class="numero_mono" id="dato_celda">—</dd></div>
+            </dl>
+            <div class="motores_vuelo" aria-label="Pulso de cada motor en microsegundos">
+              <div class="motor_vuelo"><span class="etiqueta_pequena">M1</span><span class="barra_motor"><span class="barra_motor_relleno" id="barra_motor_1"></span></span><span class="numero_mono" id="valor_motor_1">—</span></div>
+              <div class="motor_vuelo"><span class="etiqueta_pequena">M2</span><span class="barra_motor"><span class="barra_motor_relleno" id="barra_motor_2"></span></span><span class="numero_mono" id="valor_motor_2">—</span></div>
+              <div class="motor_vuelo"><span class="etiqueta_pequena">M3</span><span class="barra_motor"><span class="barra_motor_relleno" id="barra_motor_3"></span></span><span class="numero_mono" id="valor_motor_3">—</span></div>
+              <div class="motor_vuelo"><span class="etiqueta_pequena">M4</span><span class="barra_motor"><span class="barra_motor_relleno" id="barra_motor_4"></span></span><span class="numero_mono" id="valor_motor_4">—</span></div>
+            </div>
+            <p class="nota_control" id="texto_motivo" hidden></p>
+          </article>
           </div>
 
           <div class="columna_control columna_panel revelar" style="--retraso:120ms">
-            <!-- Pestañas: Vuelo (mandos y palancas), PID y Registro. Las maneja iniciar_pestanas_control() en main.js -->
+            <!-- Pestañas: Vuelo (PARO, mandos y palancas), Banco (solo en modo banco), PID, Mapa y Registro.
+                 Las maneja iniciar_pestanas_control() en main.js -->
             <div class="pestanas_control" role="tablist" aria-label="Secciones del control">
               <button type="button" class="pestana_control" role="tab" id="pestana_vuelo" aria-selected="true" aria-controls="panel_vuelo">Vuelo</button>
+              <button type="button" class="pestana_control" role="tab" id="pestana_banco" aria-selected="false" aria-controls="panel_banco" tabindex="-1" hidden>Banco</button>
               <button type="button" class="pestana_control" role="tab" id="pestana_ajuste_pid" aria-selected="false" aria-controls="panel_ajuste_pid" tabindex="-1">PID</button>
+              <button type="button" class="pestana_control" role="tab" id="pestana_mapa" aria-selected="false" aria-controls="panel_mapa" tabindex="-1">Mapa</button>
               <button type="button" class="pestana_control" role="tab" id="pestana_registro" aria-selected="false" aria-controls="panel_registro" tabindex="-1">
                 Registro<span class="pestana_control_aviso" id="aviso_registro" hidden></span>
               </button>
             </div>
 
             <div class="panel_pestana" id="panel_vuelo" role="tabpanel" aria-labelledby="pestana_vuelo">
+              <!-- ===== PARO =====
+                   Solo en la pestaña Vuelo (en teléfono queda fijo abajo mientras Vuelo está abierta). Se dispara al
+                   PRIMER toque (pointerdown), sin "mantener para confirmar": en una emergencia cada décima cuenta.
+                   La barra espaciadora lo dispara desde CUALQUIER pestaña, salvo cuando se escribe en un campo. -->
+              <div class="barra_paro">
+                <button type="button" class="boton_paro boton_paro_grande" id="boton_paro" data-paro
+                        title="Corta los motores al instante (1000 µs), incluso en el aire. Tecla: barra espaciadora, en cualquier pestaña.">
+                  <span class="boton_paro_texto">PARO</span>
+                  <span class="boton_paro_detalle">Corta los motores al instante · <kbd>Espacio</kbd></span>
+                </button>
+              </div>
+
               <!-- ===== Mandos ===== -->
               <article class="tarjeta_componente tarjeta_panel tarjeta_operacion">
                 <div class="tarjeta_componente_cabecera">
@@ -235,17 +280,17 @@
                 <fieldset class="selector_segmentos" id="selector_modo" disabled>
                   <legend class="campo_etiqueta">Modo de vuelo</legend>
                   <div class="selector_segmentos_opciones">
-                    <label class="segmento"><input type="radio" name="modo_vuelo" value="estabilizado" checked><span>Estabilizado</span></label>
-                    <label class="segmento"><input type="radio" name="modo_vuelo" value="altitud"><span>Altitud</span></label>
-                    <label class="segmento"><input type="radio" name="modo_vuelo" value="posicion"><span>Posición</span></label>
+                    <!-- Modos del dron grande y del simulador -->
+                    <label class="segmento" data-familia_modo="clasico"><input type="radio" name="modo_vuelo" value="estabilizado" checked><span>Estabilizado</span></label>
+                    <label class="segmento" data-familia_modo="clasico"><input type="radio" name="modo_vuelo" value="altitud"><span>Altitud</span></label>
+                    <label class="segmento" data-familia_modo="clasico"><input type="radio" name="modo_vuelo" value="posicion"><span>Posición</span></label>
+                    <!-- Dron v1 mejorado: se muestran cuando estado_dron trae modo "vuelo" o "banco"; solo cambia desarmado -->
+                    <label class="segmento" data-familia_modo="v1m" hidden><input type="radio" name="modo_vuelo" value="vuelo"><span>Vuelo</span></label>
+                    <label class="segmento" data-familia_modo="v1m" hidden><input type="radio" name="modo_vuelo" value="banco"><span>Banco</span></label>
                   </div>
                 </fieldset>
 
-                <button type="button" class="boton_paro" id="boton_paro" title="El paro corta los motores al instante, incluso en el aire. Mantén presionado para confirmar." disabled>
-                  <span class="boton_paro_progreso" aria-hidden="true"></span>
-                  <span class="boton_paro_texto">Mantén para paro de emergencia</span>
-                </button>
-                <p class="nota_control">El paro corta los motores al instante, incluso en el aire. Mantén presionado para confirmar.</p>
+                <p class="nota_control">El PARO de esta pestaña corta los motores al instante, incluso en el aire. La barra espaciadora hace lo mismo desde cualquier pestaña.</p>
               </article>
 
               <!-- ===== Movimiento ===== -->
@@ -297,10 +342,148 @@
                   <li><kbd>A</kbd><kbd>D</kbd><span>Girar</span></li>
                   <li><kbd>↑</kbd><kbd>↓</kbd><span>Adelante · atrás</span></li>
                   <li><kbd>←</kbd><kbd>→</kbd><span>Izquierda · derecha</span></li>
-                  <li><kbd>Espacio</kbd><span>Centrar mandos</span></li>
+                  <li><kbd>Espacio</kbd><span>PARO de emergencia</span></li>
                 </ul>
-                <p class="nota_control" id="nota_movimiento">Los mandos solo se envían con los motores armados. Al soltar, todas las palancas vuelven al centro.</p>
+                <!-- Solo la pestaña que armó manda palancas (main.js, "Quién manda las palancas") -->
+                <p class="respuesta_dron esta_error" id="aviso_control_ajeno" role="status" aria-live="polite" hidden>Otro panel tiene el control de este dron: desde esta pestaña no se mandan palancas. El PARO sí funciona.</p>
+                <p class="nota_control" id="nota_movimiento">Con los motores armados, la pestaña que armó manda las palancas 10 veces por segundo, aunque estén al centro: si dejan de llegar, el dron entra en failsafe. Al soltar, todas las palancas vuelven al centro.</p>
               </article>
+            </div>
+
+            <div class="panel_pestana" id="panel_banco" role="tabpanel" aria-labelledby="pestana_banco" hidden>
+              <!-- ===== Banco (dron v1 mejorado, modo "banco") =====
+                   Pruebas 7.1-7.3 del plan. El dron solo acepta estas órdenes en modo banco y DESARMADO
+                   (PROTOCOLO.md §3); el panel lo repite para avisar antes de mandar. -->
+              <p class="aviso_banco" role="note"><span><strong>QUITA LAS HÉLICES</strong> antes de probar: un motor de este banco puede girar a la mitad de su potencia. <span class="aviso_banco_paro">PARO: <kbd>Espacio</kbd></span></span></p>
+
+              <!-- Cuatro pruebas. En escritorio se ve una a la vez (selector de abajo, iniciar_grupos_banco() en main.js)
+                   para que la pestaña quepa sin desplazarse en la columna del panel; en teléfono y en ventanas bajas se ven todas. -->
+              <div class="pestanas_banco" role="tablist" aria-label="Pruebas del banco">
+                <button type="button" class="pestana_grupo_banco pestana_grupo_banco_activa" role="tab" id="pestana_grupo_motor" aria-selected="true" aria-controls="grupo_banco_motor" title="Probar un motor">Motor</button>
+                <button type="button" class="pestana_grupo_banco" role="tab" id="pestana_grupo_esc" aria-selected="false" aria-controls="grupo_banco_esc" title="Calibración de ESC" tabindex="-1">ESC</button>
+                <button type="button" class="pestana_grupo_banco" role="tab" id="pestana_grupo_empuje" aria-selected="false" aria-controls="grupo_banco_empuje" title="Tabla de empuje" tabindex="-1">Empuje</button>
+                <button type="button" class="pestana_grupo_banco" role="tab" id="pestana_grupo_filtro" aria-selected="false" aria-controls="grupo_banco_filtro" title="Kalman vs complementario" tabindex="-1">Filtro</button>
+              </div>
+
+              <div class="grupo_banco" id="grupo_banco_motor" role="tabpanel" aria-labelledby="pestana_grupo_motor">
+                <article class="tarjeta_componente tarjeta_panel tarjeta_banco tarjeta_banco_motor">
+                  <div class="tarjeta_componente_cabecera">
+                    <div class="cabecera_titulo">
+                      <span class="etiqueta_mono">Banco · sin hélices</span>
+                      <h2 class="titulo_tarjeta">Probar un motor</h2>
+                    </div>
+                  </div>
+                  <fieldset class="selector_segmentos" id="selector_motor_prueba">
+                    <legend class="campo_etiqueta">Motor</legend>
+                    <div class="selector_segmentos_opciones selector_segmentos_cuatro">
+                          <label class="segmento" title="M1: atrás-derecha"><input type="radio" name="motor_prueba" value="1" checked><span>M1</span></label>
+                          <label class="segmento" title="M2: frente-derecha"><input type="radio" name="motor_prueba" value="2"><span>M2</span></label>
+                          <label class="segmento" title="M3: atrás-izquierda"><input type="radio" name="motor_prueba" value="3"><span>M3</span></label>
+                          <label class="segmento" title="M4: frente-izquierda"><input type="radio" name="motor_prueba" value="4"><span>M4</span></label>
+                    </div>
+                  </fieldset>
+                  <label for="rango_us_prueba" class="control_rango">
+                    <span class="control_rango_cabecera"><span class="campo_etiqueta">Pulso al ESC</span><output class="numero_mono" id="valor_us_prueba" for="rango_us_prueba">1100 µs</output></span>
+                    <input type="range" id="rango_us_prueba" class="deslizador" min="1000" max="1500" step="10" value="1100">
+                  </label>
+                  <button type="button" class="boton_mantener" id="boton_probar_motor" disabled>Mantén pulsado para girar el motor</button>
+                  <p class="nota_control">Mientras lo mantienes, el panel repite la orden cada segundo; al soltar manda 1000 µs (parado). Si la orden deja de llegar, el dron apaga el motor solo a los 3 s. Tope: 1500 µs.</p>
+                </article>
+              </div>
+
+              <div class="grupo_banco" id="grupo_banco_esc" role="tabpanel" aria-labelledby="pestana_grupo_esc">
+                <article class="tarjeta_componente tarjeta_panel tarjeta_banco tarjeta_banco_calibracion">
+                  <div class="tarjeta_componente_cabecera">
+                    <div class="cabecera_titulo">
+                      <span class="etiqueta_mono">Banco · ESC</span>
+                      <h2 class="titulo_tarjeta">Calibración de ESC</h2>
+                    </div>
+                    <span class="estado_pid" id="estado_calibracion">Sin iniciar</span>
+                  </div>
+                  <p class="nota_control">Enseña a los 4 ESC dónde está el mínimo y el máximo del pulso, para que los 4 respondan igual. Se hace una vez, con el ESP32 por USB y la batería desconectada al empezar. Nunca es automático: cada paso lo das tú.</p>
+                  <label for="confirmar_sin_helices" class="casilla_confirmacion">
+                    <input type="checkbox" id="confirmar_sin_helices">
+                    <span>Confirmo que <strong>quité las 4 hélices</strong> y que la batería está <strong>desconectada</strong>.</span>
+                  </label>
+                  <ol class="pasos_calibracion">
+                    <li class="paso_calibracion" id="paso_calibracion_max">
+                      <span class="paso_calibracion_numero" aria-hidden="true">1</span>
+                      <div class="paso_calibracion_cuerpo">
+                        <strong>Máximo</strong>
+                        <p>Manda 2000 µs a los 4 ESC. Después <strong>conecta la batería</strong> y espera los pitidos con los que el ESC acepta el máximo (mira el manual de tu ESC).</p>
+                        <button type="button" class="boton_acceso" id="boton_calibrar_max" disabled title="Paso 1: máximo">Enviar 2000 µs</button>
+                      </div>
+                    </li>
+                    <li class="paso_calibracion" id="paso_calibracion_min">
+                      <span class="paso_calibracion_numero" aria-hidden="true">2</span>
+                      <div class="paso_calibracion_cuerpo">
+                        <strong>Mínimo</strong>
+                        <p>Cuando terminen esos pitidos, manda 1000 µs y espera los pitidos de confirmación.</p>
+                        <button type="button" class="boton_acceso" id="boton_calibrar_min" disabled title="Paso 2: mínimo">Enviar 1000 µs</button>
+                      </div>
+                    </li>
+                    <li class="paso_calibracion" id="paso_calibracion_fin">
+                      <span class="paso_calibracion_numero" aria-hidden="true">3</span>
+                      <div class="paso_calibracion_cuerpo">
+                        <strong>Terminar</strong>
+                        <p>Termina la calibración y desconecta la batería antes de tocar el dron.</p>
+                        <button type="button" class="boton_acceso" id="boton_calibrar_fin" disabled title="Paso 3: terminar">Terminar</button>
+                      </div>
+                    </li>
+                  </ol>
+                  <button type="button" class="boton_texto" id="boton_cancelar_calibracion" disabled>Cancelar calibración (manda fin)</button>
+                </article>
+              </div>
+
+              <div class="grupo_banco" id="grupo_banco_empuje" role="tabpanel" aria-labelledby="pestana_grupo_empuje">
+                <article class="tarjeta_componente tarjeta_panel tarjeta_banco tarjeta_banco_empuje">
+                  <div class="tarjeta_componente_cabecera">
+                    <div class="cabecera_titulo">
+                      <span class="etiqueta_mono">Banco · con hélices, sujeto</span>
+                      <h2 class="titulo_tarjeta">Tabla de empuje</h2>
+                    </div>
+                    <span class="estado_pid" id="estado_empuje">Sin leer</span>
+                  </div>
+                  <p class="nota_control">Gramos que marca la báscula con cada motor en cada pulso (prueba 7.3). Con esta tabla el mezclador iguala el motor de 1000 KV con los de 920 KV. Valores de 0 a 5000 g.</p>
+                  <div class="tabla_desplazable">
+                    <table class="tabla_pid tabla_empuje">
+                      <thead>
+                        <tr><th scope="col">Motor</th><th scope="col">1100</th><th scope="col">1200</th><th scope="col">1300</th><th scope="col">1400</th><th scope="col">1500</th><th scope="col">1600</th><th scope="col">1700</th><th scope="col">1800</th></tr>
+                      </thead>
+                      <tbody id="tabla_empuje_cuerpo"></tbody>
+                    </table>
+                  </div>
+                  <p class="respuesta_dron" id="respuesta_empuje" role="status" aria-live="polite" hidden></p>
+                  <div class="acciones_pid">
+                    <button type="button" class="boton_primario" id="boton_guardar_empuje" disabled>
+                      <span class="indicador_carga"></span>
+                      <span>Guardar en el dron</span>
+                    </button>
+                    <button type="button" class="boton_acceso" id="boton_leer_empuje" disabled>Leer del dron</button>
+                  </div>
+                </article>
+              </div>
+
+              <div class="grupo_banco" id="grupo_banco_filtro" role="tabpanel" aria-labelledby="pestana_grupo_filtro">
+                <article class="tarjeta_componente tarjeta_panel tarjeta_banco tarjeta_banco_kalman">
+                  <div class="tarjeta_componente_cabecera">
+                    <div class="cabecera_titulo">
+                      <span class="etiqueta_mono">Banco · estimación</span>
+                      <h2 class="titulo_tarjeta">Kalman vs complementario</h2>
+                    </div>
+                  </div>
+                  <table class="tabla_pid tabla_comparacion">
+                    <thead>
+                      <tr><th scope="col">Eje (°)</th><th scope="col">Kalman</th><th scope="col">Complem.</th><th scope="col">Diferencia</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr><td>Alabeo</td><td id="comparacion_kalman_alabeo">—</td><td id="comparacion_complementario_alabeo">—</td><td id="comparacion_diferencia_alabeo">—</td></tr>
+                      <tr><td>Cabeceo</td><td id="comparacion_kalman_cabeceo">—</td><td id="comparacion_complementario_cabeceo">—</td><td id="comparacion_diferencia_cabeceo">—</td></tr>
+                    </tbody>
+                  </table>
+                  <p class="nota_control">Inclina el dron a mano y compara. R es cuánto ruido se le supone al acelerómetro: si el Kalman tiembla o se desvía al mover el dron de lado, R es demasiado baja; si al dejarlo quieto tarda mucho en volver al ángulo real, es demasiado alta.</p>
+                </article>
+              </div>
             </div>
 
             <div class="panel_pestana" id="panel_ajuste_pid" role="tabpanel" aria-labelledby="pestana_ajuste_pid" hidden>
@@ -356,6 +539,8 @@
                       <button type="button" class="boton_acceso" id="boton_leer_pid" disabled>Leer del dron</button>
                       <button type="button" class="boton_texto" id="boton_restablecer_pid">Restablecer eje</button>
                     </div>
+                    <!-- Respuesta del dron v1m a "pid": guardado en NVS o el error (ganancia fuera de rango) -->
+                    <p class="respuesta_dron" id="respuesta_pid" role="status" aria-live="polite" hidden></p>
                   </div>
 
                   <div class="resumen_pid">
@@ -366,8 +551,139 @@
                       </thead>
                       <tbody id="tabla_pid_cuerpo"></tbody>
                     </table>
-                    <p class="nota_control">Los valores iniciales son de referencia. Ajusta un eje a la vez, en pasos pequeños y con el dron sujeto.</p>
+                    <p class="nota_control" id="nota_pid">Los valores iniciales son de referencia. Ajusta un eje a la vez, en pasos pequeños y con el dron sujeto.</p>
                   </div>
+                </div>
+              </article>
+            </div>
+
+            <div class="panel_pestana" id="panel_mapa" role="tabpanel" aria-labelledby="pestana_mapa" hidden>
+              <!-- ===== Mapa en vivo y plan de misión (plan de mapas, Fase 2 D) =====
+                   Lo maneja mapa_vivo.js. Contrato: docs/mapa/contratos_mapa.md §2.2 (planes) y §3 (capas).
+                   La geocerca se valida aquí con las MISMAS reglas que la API (mapa_bm.validar_plan). -->
+              <article class="tarjeta_componente tarjeta_panel tarjeta_mapa_vivo">
+                <div class="tarjeta_componente_cabecera">
+                  <div class="cabecera_titulo">
+                    <span class="etiqueta_mono">Mapa en vivo</span>
+                    <h2 class="titulo_tarjeta">Posición del dron</h2>
+                  </div>
+                  <span class="estado_posicion" id="estado_posicion" role="status" aria-live="polite">Sin GPS</span>
+                </div>
+                <div class="contenedor_mapa_dron" id="mapa_dron"></div>
+                <dl class="datos_posicion">
+                  <div class="dato_posicion"><dt>Latitud</dt><dd class="numero_mono" id="dato_latitud">—</dd></div>
+                  <div class="dato_posicion"><dt>Longitud</dt><dd class="numero_mono" id="dato_longitud">—</dd></div>
+                  <div class="dato_posicion"><dt>Rumbo</dt><dd class="numero_mono" id="dato_rumbo_mapa">—</dd></div>
+                  <div class="dato_posicion"><dt>Al home</dt><dd class="numero_mono" id="dato_distancia_home">—</dd></div>
+                </dl>
+                <div class="acciones_mapa">
+                  <button type="button" class="boton_acceso" id="boton_centrar_dron" disabled>Centrar en el dron</button>
+                  <button type="button" class="boton_texto" id="boton_limpiar_rastro">Limpiar rastro</button>
+                  <label for="interruptor_editor_mision" class="interruptor">
+                    <input type="checkbox" id="interruptor_editor_mision" autocomplete="off" checked>
+                    <span class="interruptor_pista" aria-hidden="true"></span>
+                    <span class="campo_etiqueta">Editar waypoints</span>
+                  </label>
+                </div>
+                <p class="nota_control" id="nota_editor_mapa">Editor activo: clic en el mapa agrega un waypoint · arrastrar lo mueve · clic derecho o mantener 600 ms lo borra.</p>
+              </article>
+
+              <article class="tarjeta_componente tarjeta_panel tarjeta_plan_mision">
+                <div class="tarjeta_componente_cabecera">
+                  <div class="cabecera_titulo">
+                    <span class="etiqueta_mono">Plan de misión</span>
+                    <h2 class="titulo_tarjeta">Waypoints</h2>
+                  </div>
+                  <div class="cabecera_acciones">
+                    <span class="insignia_geocerca" id="insignia_geocerca">Geocerca 8 km · máx. 122 m</span>
+                    <button type="button" class="boton_texto" id="boton_vaciar_plan">Vaciar plan</button>
+                  </div>
+                </div>
+
+                <!-- Home: posición del dron con fix (automático la primera vez) o un punto del mapa -->
+                <div class="bloque_home">
+                  <div class="bloque_home_textos">
+                    <span class="campo_etiqueta">Home</span>
+                    <span class="numero_mono" id="texto_home">Sin home</span>
+                    <span class="texto_ayuda" id="origen_home">Se toma la posición del dron en cuanto tenga fix.</span>
+                  </div>
+                  <div class="bloque_home_acciones">
+                    <button type="button" class="boton_acceso" id="boton_home_dron" disabled>Usar posición del dron</button>
+                    <button type="button" class="boton_texto" id="boton_home_mapa" aria-pressed="false">Fijar en el mapa</button>
+                  </div>
+                </div>
+
+                <div class="fila_altitud">
+                  <label for="campo_altitud_defecto" class="campo_etiqueta" title="Altitud de los waypoints nuevos, en metros">Altitud (m)</label>
+                  <input type="number" id="campo_altitud_defecto" class="campo_entrada campo_numero" min="0.5" max="122" step="0.5" value="12" autocomplete="off">
+                  <button type="button" class="boton_texto" id="boton_altitud_todos">Aplicar a todos</button>
+                </div>
+
+                <div class="tabla_waypoints_envoltura">
+                  <table class="tabla_waypoints">
+                    <thead>
+                      <tr><th scope="col">#</th><th scope="col">Latitud</th><th scope="col">Longitud</th><th scope="col">Alt. m</th><th scope="col">Al home</th><th scope="col" aria-label="Quitar"></th></tr>
+                    </thead>
+                    <tbody id="tabla_waypoints_cuerpo"></tbody>
+                  </table>
+                  <p class="tabla_waypoints_vacia" id="tabla_waypoints_vacia">Sin waypoints. Activa "Editar waypoints" y haz clic en el mapa.</p>
+                </div>
+                <div class="resumen_plan">
+                  <p class="nota_control" id="resumen_plan" role="status" aria-live="polite"></p>
+                </div>
+                <ul class="lista_errores_plan" id="lista_errores_plan" aria-live="polite"></ul>
+
+                <!-- Guardar en la API (POST /mission_plans) -->
+                <div class="fila_guardar_plan">
+                  <label for="campo_nombre_plan" class="campo_etiqueta">Nombre del plan</label>
+                  <input type="text" id="campo_nombre_plan" class="campo_entrada" maxlength="80" placeholder="Nombre del plan" autocomplete="off">
+                  <button type="button" class="boton_primario" id="boton_guardar_plan" disabled>
+                    <span class="indicador_carga"></span>
+                    <span>Guardar plan</span>
+                  </button>
+                </div>
+                <p class="nota_resultado" id="resultado_plan" role="status" aria-live="polite"></p>
+
+                <!-- Planes guardados (GET /mission_plans; DELETE solo rol 4 o superior). Plegado: es una acción secundaria
+                     y así la tarjeta del plan cabe junto al mapa sin desplazarse -->
+                <details class="ajustes_camara planes_guardados">
+                  <summary class="ajustes_camara_titulo">
+                    <span class="etiqueta_mono">Planes guardados</span>
+                    <span class="etiqueta_pequena">Cargar o borrar</span>
+                  </summary>
+                  <div class="fila_planes_guardados">
+                    <label for="selector_planes" class="campo_etiqueta">Plan guardado</label>
+                    <select id="selector_planes" class="campo_entrada campo_selector" autocomplete="off">
+                      <option value="">Cargando planes…</option>
+                    </select>
+                    <div class="fila_planes_acciones">
+                      <button type="button" class="boton_acceso" id="boton_cargar_plan" disabled>Cargar</button>
+                      <button type="button" class="boton_texto boton_texto_peligro" id="boton_borrar_plan" disabled>Borrar</button>
+                      <button type="button" class="boton_texto" id="boton_actualizar_planes">Actualizar</button>
+                    </div>
+                  </div>
+                </details>
+
+                <!-- Enviar al dron: comando iniciar_mision por el /ws (drone_ws_rt.check_mision) -->
+                <div class="bloque_envio_mision">
+                  <fieldset class="selector_segmentos" id="selector_tipo_mision">
+                    <legend class="campo_etiqueta">Tipo de misión</legend>
+                    <div class="selector_segmentos_opciones">
+                      <label class="segmento"><input type="radio" name="tipo_mision" value="seco" checked><span>Seco</span></label>
+                      <label class="segmento"><input type="radio" name="tipo_mision" value="inundado"><span>Inundado</span></label>
+                    </div>
+                  </fieldset>
+                  <button type="button" class="boton_enviar_mision" id="boton_enviar_mision" disabled>Enviar misión al dron</button>
+                  <p class="motivo_envio" id="motivo_envio" role="status" aria-live="polite"></p>
+                  <!-- Confirmación: es un comando de vuelo (el dron armado despega a la altura del primer waypoint) -->
+                  <div class="confirmacion_mision" id="confirmacion_mision" role="alertdialog" aria-labelledby="texto_confirmacion_mision" hidden>
+                    <p id="texto_confirmacion_mision"></p>
+                    <div class="confirmacion_mision_acciones">
+                      <button type="button" class="boton_confirmar_mision" id="boton_confirmar_mision">Sí, enviar</button>
+                      <button type="button" class="boton_texto" id="boton_cancelar_mision">Cancelar</button>
+                    </div>
+                  </div>
+                  <p class="respuesta_dron" id="respuesta_mision" role="status" aria-live="polite" hidden></p>
                 </div>
               </article>
             </div>
@@ -391,6 +707,11 @@
   <script src="../../main.js?v=7"></script>
   <script src="../sesion_panel.js?v=8"></script>
   <script src="../enlace_ws.js?v=1"></script>
-  <script src="main.js?v=4"></script>
+  <script src="../../vendor/pmtiles@4.5.0/pmtiles.js"></script>
+  <script src="../../vendor/protomaps-basemaps@5.7.2/basemaps.js"></script>
+  <script src="../mapa_samati.js?v=2"></script>
+  <script src="../plan_mision.js?v=2"></script>
+  <script src="mapa_vivo.js?v=3"></script>
+  <script src="main.js?v=9"></script>
 </body>
 </html>

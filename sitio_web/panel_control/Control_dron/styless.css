@@ -29,9 +29,10 @@
 .panel_pestana { display: flex; flex-direction: column; gap: 16px; min-height: 0; animation: animacion_entrada .3s ease both; }
 .panel_pestana[hidden] { display: none; }
 
-/* Pestañas del panel: mismo estilo segmentado que las del PID, a todo el ancho */
+/* Pestañas del panel: mismo estilo segmentado que las del PID, a todo el ancho.
+   Columnas automáticas: "Banco" solo aparece en modo banco y las demás se reparten el ancho */
 .pestanas_control {
-  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 5px; flex: none;
+  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px; padding: 5px; flex: none;
   border-radius: 14px; background: var(--color_superficie); border: 1px solid var(--color_linea);
 }
 .pestana_control {
@@ -45,15 +46,16 @@
 .pestana_control:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(111, 180, 255, .4); }
 .pestana_control_aviso { width: 7px; height: 7px; border-radius: 50%; background: var(--color_error); box-shadow: 0 0 0 3px rgba(255, 110, 90, .2); }
 .pestana_control_aviso[hidden] { display: none; }
+.pestana_control[hidden] { display: none; }
 
-/* Operación: armar y paro lado a lado, luego los cuatro mandos y el modo */
+/* Operación: armar a todo el ancho, luego los cuatro mandos y el modo.
+   El PARO va justo antes, en .barra_paro: primera fila de la pestaña Vuelo (solo se ve con Vuelo abierta) */
 .tarjeta_operacion {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-template-areas: "cabecera cabecera" "armar paro" "mandos mandos" "modo modo" "nota nota";
+  grid-template-areas: "cabecera cabecera" "armar armar" "mandos mandos" "modo modo" "nota nota";
 }
 .tarjeta_operacion > .tarjeta_componente_cabecera { grid-area: cabecera; }
 .tarjeta_operacion > .boton_armar { grid-area: armar; }
-.tarjeta_operacion > .boton_paro { grid-area: paro; }
 .tarjeta_operacion > .cuadricula_mandos { grid-area: mandos; grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .tarjeta_operacion > .selector_segmentos { grid-area: modo; }
 .tarjeta_operacion > .nota_control { grid-area: nota; }
@@ -324,11 +326,13 @@
 /* Selector por segmentos (modo de vuelo) */
 .selector_segmentos { margin: 0; padding: 0; border: none; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .selector_segmentos legend { padding: 0; margin-bottom: 10px; }
+/* Columnas automáticas: 3 modos del dron grande, 2 del v1m (los otros quedan [hidden]) o los 4 motores del banco */
 .selector_segmentos_opciones {
-  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 4px;
+  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px; padding: 4px;
   border-radius: 12px; background: rgba(6, 14, 30, .55); border: 1px solid var(--color_linea);
 }
 .segmento { position: relative; cursor: pointer; }
+.segmento[hidden] { display: none; }
 .segmento input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
 .segmento span {
   display: block; text-align: center; padding: 9px 6px; border-radius: 9px;
@@ -340,26 +344,37 @@
 .segmento:hover input:not(:checked):not(:disabled) + span { color: var(--color_texto); background: rgba(111, 180, 255, .08); }
 .selector_segmentos:disabled .segmento { cursor: not-allowed; opacity: .5; }
 
-/* Paro de emergencia: hay que mantenerlo presionado */
+/* Paro de emergencia: se dispara al PRIMER toque (main.js, pointerdown) o con la barra espaciadora.
+   Rojo sólido y el más grande del panel: en una emergencia no hay que buscarlo */
+.barra_paro { flex: none; }
 .boton_paro {
-  --tiempo_paro: 600ms;
-  position: relative; overflow: hidden;
-  display: flex; align-items: center; justify-content: center;
-  font-family: var(--fuente_texto); font-size: var(--texto_base); font-weight: 600; letter-spacing: .01em;
-  color: var(--color_error); background: rgba(255, 110, 90, .08);
-  border: 1px solid rgba(255, 130, 110, .5); border-radius: 12px; padding: 16px 18px;
-  cursor: pointer; user-select: none; -webkit-user-select: none; touch-action: none;
-  transition: border-color .25s, background .25s;
+  position: relative;
+  display: flex; align-items: center; justify-content: center; gap: 4px 14px; flex-wrap: wrap;
+  font-family: var(--fuente_titulos); font-size: var(--titulo_xs); font-weight: 700; letter-spacing: .12em;
+  color: #071226; background: var(--color_error);
+  border: 2px solid var(--color_error); border-radius: 14px; padding: 14px 18px;
+  cursor: pointer; user-select: none; -webkit-user-select: none; touch-action: manipulation;
+  transition: background .15s, box-shadow .2s, translate .15s;
 }
-.boton_paro:hover:not(:disabled) { border-color: var(--color_error); background: rgba(255, 110, 90, .14); }
-.boton_paro:disabled { opacity: .45; cursor: not-allowed; }
-.boton_paro_progreso {
-  position: absolute; inset: 0; background: var(--color_error);
-  transform: scaleX(0); transform-origin: left; transition: transform .2s ease-out;
+.boton_paro_grande { width: 100%; min-height: 64px; box-shadow: 0 10px 30px -14px rgba(255, 138, 120, .7); }
+.boton_paro:hover { background: color-mix(in srgb, var(--color_error) 85%, var(--color_texto)); box-shadow: 0 12px 34px -12px rgba(255, 138, 120, .85); }
+.boton_paro:focus-visible { outline: none; box-shadow: 0 0 0 4px rgba(255, 138, 120, .45); }
+/* Al dispararse: se hunde un instante (respuesta visual de que el paro salió) */
+.boton_paro.esta_presionado { background: color-mix(in srgb, var(--color_error) 45%, var(--color_texto)); translate: 0 1px; box-shadow: 0 0 0 6px rgba(255, 138, 120, .35); }
+/* Sin enlace con la API sigue pulsable (el registro avisa que no salió), pero se ve apagado */
+.boton_paro.esta_sin_enlace { opacity: .6; }
+.boton_paro_texto { position: relative; }
+.boton_paro_detalle {
+  font-family: var(--fuente_texto); font-size: var(--texto_sm); font-weight: 500; letter-spacing: 0;
 }
-.boton_paro.esta_presionado .boton_paro_progreso { transform: scaleX(1); transition: transform var(--tiempo_paro) linear; }
-.boton_paro_texto { position: relative; transition: color .2s; }
-.boton_paro.esta_presionado .boton_paro_texto { color: #071226; }
+.boton_paro_detalle kbd { color: #071226; background: rgba(255, 255, 255, .35); border-color: rgba(7, 18, 38, .35); box-shadow: none; }
+/* Copia del PARO dentro del vídeo: solo en pantalla completa, donde la columna del panel no se ve */
+.boton_paro_pantalla {
+  position: absolute; right: 16px; top: 50%; translate: 0 -50%; z-index: 4;
+  display: none; min-width: 120px; min-height: 64px;
+}
+.marco_video:fullscreen .boton_paro_pantalla { display: flex; }
+.marco_video:fullscreen .boton_paro_pantalla.esta_presionado { translate: 0 calc(-50% + 1px); }
 
 /* ===== Movimiento ===== */
 .zona_palancas {
@@ -442,17 +457,19 @@ kbd.esta_pulsada { color: #071226; background: var(--color_acento); border-color
 }
 .estado_pid.esta_sincronizado { color: var(--color_acento_claro); border-color: rgba(111, 180, 255, .45); }
 
-.pestanas_pid {
+.pestanas_pid, .pestanas_banco {
   display: flex; gap: 4px; padding: 4px; align-self: flex-start; max-width: 100%; overflow-x: auto;
   border-radius: 12px; background: rgba(6, 14, 30, .55); border: 1px solid var(--color_linea);
 }
-.pestana_pid {
+.pestana_pid, .pestana_grupo_banco {
   position: relative; font-family: var(--fuente_texto); font-size: var(--texto_md); font-weight: 500;
   color: var(--color_texto_secundario); background: transparent; border: none; border-radius: 9px;
   padding: 9px 18px; cursor: pointer; white-space: nowrap; transition: background .25s, color .25s;
 }
-.pestana_pid:hover { color: var(--color_texto); background: rgba(111, 180, 255, .08); }
-.pestana_pid_activa, .pestana_pid_activa:hover { background: var(--color_acento); color: #071226; }
+.pestana_pid:hover, .pestana_grupo_banco:hover { color: var(--color_texto); background: rgba(111, 180, 255, .08); }
+.pestana_pid_activa, .pestana_pid_activa:hover,
+.pestana_grupo_banco_activa, .pestana_grupo_banco_activa:hover { background: var(--color_acento); color: #071226; }
+.pestana_pid:focus-visible, .pestana_grupo_banco:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(111, 180, 255, .4); }
 .pestana_pid.esta_modificada::after {
   content: ''; position: absolute; top: 6px; right: 6px; width: 6px; height: 6px; border-radius: 50%;
   background: var(--color_alerta);
@@ -494,11 +511,98 @@ kbd.esta_pulsada { color: #071226; background: var(--color_acento); border-color
 /* ===== Cortes del proyecto: max-width 480 / 768 / 1024 · min-width 1440 / 1920 · (pointer: coarse) =====
    "width > 1024px" es el complemento exacto de max-width: 1024px (escritorio con barra lateral). */
 
-/* ===== Pantalla única (escritorio): todo cabe en el alto de la ventana, sin scroll de página ni de columnas =====
+/* ===== Estado del vuelo (dron v1 mejorado) ===== */
+.tarjeta_estado_vuelo { flex: none; }
+.tarjeta_estado_vuelo[hidden] { display: none; }
+.insignia_estado_vuelo {
+  font-family: var(--fuente_mono); font-size: var(--texto_xs); letter-spacing: .12em; text-transform: uppercase;
+  padding: 6px 12px; border-radius: 999px; color: var(--color_texto_tenue); border: 1px solid var(--color_linea);
+  transition: color .3s, border-color .3s, background .3s;
+}
+.insignia_estado_vuelo[data-estado="armado"] { color: var(--color_error); border-color: rgba(255, 130, 110, .45); background: rgba(255, 110, 90, .08); }
+.insignia_estado_vuelo[data-estado="failsafe"],
+.insignia_estado_vuelo[data-estado="error"] { color: #071226; border-color: var(--color_error); background: var(--color_error); }
+.datos_vuelo {
+  margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 110px), 1fr)); gap: 8px 14px;
+}
+.dato_vuelo { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dato_vuelo dt { font-family: var(--fuente_mono); font-size: var(--texto_xs); letter-spacing: .1em; text-transform: uppercase; color: var(--color_texto_tenue); }
+.dato_vuelo dd { margin: 0; font-variant-numeric: tabular-nums; }
+.esta_alerta { color: var(--color_error); }
+.motores_vuelo { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 112px), 1fr)); gap: 8px 16px; }
+/* Etiqueta y pulso en una línea, la barra debajo: así caben los cuatro motores en una fila junto al vídeo */
+.motor_vuelo { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 4px 8px; }
+.motor_vuelo .barra_motor { grid-column: 1 / -1; grid-row: 2; }
+.motor_vuelo .numero_mono { text-align: right; font-variant-numeric: tabular-nums; }
+/* Barra de 1000 µs (vacía) a 2000 µs (llena) */
+.barra_motor { position: relative; height: 8px; border-radius: 999px; background: rgba(140, 175, 235, .14); overflow: hidden; }
+.barra_motor_relleno {
+  position: absolute; inset: 0 auto 0 0; width: 0; border-radius: 999px;
+  background: var(--color_acento); transition: width .1s linear;
+}
+
+/* ===== Banco ===== */
+.aviso_banco {
+  margin: 0; padding: 12px 16px; border-radius: 12px; flex: none;
+  font-size: var(--texto_md); line-height: 1.5; color: var(--color_texto);
+  background: rgba(242, 196, 107, .1); border: 1px solid rgba(242, 196, 107, .45);
+}
+.aviso_banco strong { color: var(--color_alerta); letter-spacing: .04em; }
+.tarjeta_banco { flex: none; }
+.aviso_banco_paro { white-space: nowrap; color: var(--color_texto_secundario); }
+.aviso_banco_paro kbd { margin-left: 4px; }
+/* Grupos del banco: en teléfono se ven los dos, uno debajo del otro, y el selector no hace falta */
+.pestanas_banco { display: none; }
+.grupo_banco { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.selector_segmentos_cuatro .segmento span { font-family: var(--fuente_mono); }
+/* Mantener pulsado: mientras gira, se llena de acento */
+.boton_mantener {
+  font-family: var(--fuente_texto); font-size: var(--texto_base); font-weight: 600; color: var(--color_texto);
+  background: rgba(6, 14, 30, .45); border: 1px solid rgba(111, 180, 255, .45); border-radius: 12px;
+  padding: 14px 16px; min-height: var(--tam_toque); cursor: pointer;
+  user-select: none; -webkit-user-select: none; touch-action: none; -webkit-touch-callout: none;
+  transition: background .2s, border-color .2s, color .2s;
+}
+.boton_mantener:hover:not(:disabled) { border-color: var(--color_acento); background: var(--color_superficie_hover); }
+.boton_mantener.esta_presionado { color: #071226; background: var(--color_acento); border-color: var(--color_acento); }
+.boton_mantener:disabled { opacity: .45; cursor: not-allowed; }
+.boton_mantener:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(111, 180, 255, .4); }
+.casilla_confirmacion { display: flex; align-items: flex-start; gap: 10px; font-size: var(--texto_md); line-height: 1.5; color: var(--color_texto_secundario); cursor: pointer; }
+.casilla_confirmacion input { width: 18px; height: 18px; margin: 3px 0 0; flex: none; accent-color: var(--color_acento); }
+.casilla_confirmacion strong { color: var(--color_texto); }
+/* Línea de pasos de la calibración: el paso que toca se resalta y los hechos quedan marcados */
+.pasos_calibracion { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.paso_calibracion {
+  display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 12px; padding: 12px;
+  border-radius: 12px; border: 1px solid var(--color_linea); transition: border-color .25s, background .25s;
+}
+.paso_calibracion_numero {
+  width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center;
+  font-family: var(--fuente_mono); font-size: var(--texto_sm); color: var(--color_acento_claro);
+  border: 1px solid rgba(111, 180, 255, .45);
+}
+.paso_calibracion_cuerpo { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
+.paso_calibracion_cuerpo p { margin: 0; font-size: var(--texto_sm); line-height: 1.5; color: var(--color_texto_secundario); }
+.paso_calibracion.esta_actual { border-color: rgba(111, 180, 255, .55); background: rgba(111, 180, 255, .06); }
+.paso_calibracion.esta_hecho .paso_calibracion_numero { color: #071226; background: var(--color_acento); border-color: var(--color_acento); }
+/* Tabla de empuje: 9 columnas; en pantallas angostas se desplaza de lado en vez de aplastar los campos */
+.tabla_desplazable { overflow-x: auto; scrollbar-width: thin; scrollbar-color: rgba(140, 175, 235, .3) transparent; }
+.tabla_empuje { min-width: 640px; }
+.tabla_empuje th, .tabla_empuje td { padding: 4px 3px; }
+.tabla_empuje tbody th { text-align: left; font-weight: 500; color: var(--color_texto_secundario); }
+.campo_empuje { min-width: 0; width: 100%; padding: 6px 6px; font-size: var(--texto_sm); }
+.respuesta_dron { margin: 0; font-size: var(--texto_sm); line-height: 1.5; color: var(--color_acento_claro); }
+.respuesta_dron[hidden] { display: none; }
+.respuesta_dron.esta_error { color: var(--color_error); }
+.tabla_comparacion td { font-variant-numeric: tabular-nums; }
+
+/* ===== Pantalla única (escritorio > 1024 px de ancho y >= 600 px de alto): todo cabe en la ventana, sin scroll =====
    Las medidas verticales escalan con el alto disponible (vh): palancas, rellenos y separaciones.
-   El desplazamiento interno de las columnas queda solo como red de seguridad para ventanas de menos de 650 px de alto;
-   lo único que desplaza por diseño es la lista de líneas del registro cuando hay muchas. */
-@media (width > 1024px) {
+   Columna izquierda = observar (vídeo + Estado del vuelo); derecha = mandar (pestañas). En Vuelo manda el vídeo
+   (columna 4:3 ancha); en Banco, PID, Mapa y Registro la columna del vídeo se angosta y la pestaña gana el ancho.
+   Lo único que desplaza por diseño: la lista del registro y la tabla de waypoints cuando tienen muchas filas.
+   El desplazamiento de las columnas queda solo como red de seguridad. Por debajo de 600 px de alto: scroll normal. */
+@media (width > 1024px) and (height >= 600px) {
   .vista_control {
     --hueco_columna: clamp(8px, 1.3vh, 16px);          /* entre pestañas y tarjetas */
     --relleno_tarjeta: clamp(10px, 1.7vh, 22px);       /* relleno vertical de cada tarjeta */
@@ -531,14 +635,20 @@ kbd.esta_pulsada { color: #071226; background: var(--color_acento); border-color
   /* Vídeo: el marco mide 4:3 por el ancho de la tarjeta; si la columna es baja, encoge y el cuadro 4:3 se centra dentro */
   .tarjeta_video { flex: 0 1 auto; min-height: 0; }
   .ajustes_camara { padding-top: clamp(8px, 1.3vh, 14px); }
-  .ajustes_camara_cuerpo { padding-top: clamp(10px, 1.5vh, 16px); gap: clamp(10px, 1.5vh, 16px) 20px; }
+  .ajustes_camara_cuerpo {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+    padding-top: clamp(8px, 1.2vh, 14px); gap: clamp(6px, 1vh, 12px) 18px;
+  }
+  .ajustes_camara_cuerpo .control_rango { gap: 2px; }
+  .ajustes_camara_cuerpo .campo { gap: 4px; }
+  .ajustes_camara_cuerpo .campo_selector { padding-top: 7px; padding-bottom: 7px; font-size: var(--texto_sm); }
 
   /* ----- Vuelo ----- */
   .tarjeta_operacion { grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); container: tarjeta_operacion / inline-size; }
   .tarjeta_operacion > .cuadricula_mandos { gap: 8px; }
   .boton_armar { padding: clamp(8px, 1.3vh, 15px) 10px; }
-  /* El paro: el más ancho de la fila, nunca por debajo de --tam_toque de alto */
-  .boton_paro { min-height: var(--tam_toque); padding: clamp(8px, 1.3vh, 16px) 10px; }
+  /* El PARO, primera fila de Vuelo: alto que escala con la ventana, nunca por debajo de 56 px */
+  .boton_paro_grande { min-height: max(56px, 6.5vh); padding: clamp(8px, 1.3vh, 14px) 14px; }
   .tarjeta_operacion .boton_mando {
     flex-direction: row; align-items: center; justify-content: center; gap: 7px;
     padding: clamp(6px, 1.1vh, 12px) 8px; font-size: var(--texto_sm); line-height: 1.25;
@@ -605,10 +715,11 @@ kbd.esta_pulsada { color: #071226; background: var(--color_acento); border-color
   .lista_registro { flex: 1 1 0; min-height: 0; max-height: none; }
 }
 
-/* Cuadro 4:3 exacto del vídeo (escritorio, salvo pantalla completa y tarjeta angosta, que tienen su propio diseño):
+/* Cuadro 4:3 exacto del vídeo (escritorio, salvo pantalla completa, que tiene su propio diseño; también con la columna
+   angosta de Banco/PID/Mapa/Registro, donde el HUD se compacta en vez de bajar bajo el vídeo):
    el marco es un contenedor de tamaño y la imagen, el aviso, el HUD y el fondo ocupan el mayor 4:3 que cabe, centrado */
-@media (width > 1024px) {
-  @container tarjeta_video (width > 440px) {
+@media (width > 1024px) and (height >= 600px) {
+  @container tarjeta_video (width > 200px) {
     .marco_video:not(:fullscreen) {
       flex: 1 1 auto; height: calc(100cqw * 3 / 4); min-height: 160px; aspect-ratio: auto;
       container: marco_video / size;
@@ -636,14 +747,45 @@ kbd.esta_pulsada { color: #071226; background: var(--color_acento); border-color
 
 /* Tarjeta de operación angosta (panel de 440-560 px): el paro cabe en una línea y los cuatro mandos también
    (sin el icono, que es decorativo; "Regresar a casa" toma la columna más ancha) */
-@media (width > 1024px) {
+@media (width > 1024px) and (height >= 600px) {
   @container tarjeta_operacion (max-width: 520px) {
-    .boton_armar, .boton_paro { font-size: var(--texto_md); }
+    .boton_armar { font-size: var(--texto_md); }
     .tarjeta_operacion > .cuadricula_mandos { grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.5fr); }
     .tarjeta_operacion .boton_mando svg { display: none; }
   }
-  /* Tarjeta de vídeo angosta (1025-1200 px): botones de la barra solo con icono; el texto queda para lectores de pantalla */
+  /* HUD compacto: cuadro de vídeo angosto (columna fuera de Vuelo) o bajo (ajustes de imagen abiertos en una ventana baja) */
+  @container marco_video (max-width: 440px) or (max-height: 340px) {
+    .hud_esquina { display: none; }
+    .hud_superior { top: 8px; left: 8px; right: 8px; gap: 4px; }
+    .hud_etiqueta { padding: 3px 7px; letter-spacing: .06em; }
+    .hud_rumbo { display: none; }
+    .hud_inferior { left: 8px; right: 8px; bottom: 8px; gap: 4px; }
+    .hud_dato { padding: 4px 7px; gap: 1px; border-radius: 8px; }
+    .hud_dato_valor { font-size: var(--texto_base); }
+    .hud_dato_nombre { font-size: 10.5px; letter-spacing: .04em; }
+    .hud_dato_modo .hud_dato_valor { font-size: var(--texto_xs); padding-top: 2px; }
+  }
+  /* HUD en dos filas (tarjeta de menos de 640 px): sin vídeo, el aviso va arriba para que los datos no lo tapen */
+  @container tarjeta_video (max-width: 639px) {
+    .marco_video:not(:fullscreen) > .video_espera { justify-content: flex-start; gap: 10px; padding-top: 48px; }
+  }
+  @container marco_video (max-height: 300px) {
+    .marco_video:not(:fullscreen) > .video_espera { padding-top: 36px; }
+    .video_espera_marca { display: none; }
+  }
+  /* Tarjeta de vídeo angosta (columna del vídeo fuera de Vuelo, o 1025-1200 px): botones de la barra solo con icono
+     (el texto queda para lectores de pantalla), cabecera en una línea y HUD compacto sobre el vídeo */
   @container tarjeta_video (max-width: 440px) {
+    .selector_maquina { flex: 1; }
+    .selector_maquina .campo_selector { flex: 1; min-width: 0; }
+    .selector_maquina > .etiqueta_mono {
+      position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;
+      clip-path: inset(50%); white-space: nowrap; border: 0;
+    }
+    .estado_camara { padding: 5px 10px; }
+    .ajustes_camara_titulo .etiqueta_pequena { display: none; }
+    .video_espera p { font-size: var(--texto_sm); }
+    .video_espera_marca { width: 16px; height: 16px; }
     .boton_icono { padding: 8px 10px; }
     .boton_icono span {
       position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;
@@ -653,12 +795,20 @@ kbd.esta_pulsada { color: #071226; background: var(--color_acento); border-color
 }
 
 /* Cabeceras de tarjeta en una línea (etiqueta + título) cuando la ventana es baja */
-@media (width > 1024px) and (max-height: 960px) {
+@media (width > 1024px) and (600px <= height <= 960px) {
   .cabecera_titulo { flex-direction: row; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; }
 }
-/* La nota del paro se ve cuando hay alto; en ventanas bajas queda en el title del botón (el botón ya dice qué hace) */
-@media (width > 1024px) and (max-height: 780px) {
+/* La nota de operación se ve cuando hay alto; en ventanas bajas sobra (el PARO ya dice qué hace) */
+@media (width > 1024px) and (600px <= height <= 780px) {
   .tarjeta_operacion > .nota_control { display: none; }
+}
+/* Ventanas muy bajas (laptop de 768 px con la barra del navegador): la nota larga de las palancas también se oculta */
+@media (width > 1024px) and (600px <= height <= 700px) {
+  #nota_movimiento { display: none; }
+}
+/* Ventanas de 720 px o menos: la calibración se explica con sus pasos y la casilla (batería desconectada) */
+@media (width > 1024px) and (600px <= height <= 720px) {
+  .tarjeta_banco_calibracion > .nota_control { display: none; }
 }
 
 /* PID en una tarjeta ancha (monitores grandes): ganancias y resumen lado a lado */
@@ -693,7 +843,7 @@ kbd.esta_pulsada { color: #071226; background: var(--color_acento); border-color
 }
 
 @media (max-width: 480px) {
-  .tarjeta_operacion { grid-template-columns: minmax(0, 1fr); grid-template-areas: "cabecera" "armar" "mandos" "modo" "paro" "nota"; }
+  .tarjeta_operacion { grid-template-columns: minmax(0, 1fr); grid-template-areas: "cabecera" "armar" "mandos" "modo" "nota"; }
   .tarjeta_operacion > .cuadricula_mandos { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .selector_maquina { width: 100%; }
   .selector_maquina .campo_selector { flex: 1; min-width: 0; }
@@ -706,6 +856,8 @@ kbd.esta_pulsada { color: #071226; background: var(--color_acento); border-color
   .pestana_pid { padding-inline: 4px; }
 }
 
+/* Teléfono, tableta y ventanas bajas (fuera de la pantalla única de escritorio) */
+@media (width <= 1024px), (height < 600px) {
 @container tarjeta_video (max-width: 440px) {
   .hud_esquina { display: none; }
   .hud_superior { left: 12px; right: 12px; }
@@ -729,6 +881,20 @@ kbd.esta_pulsada { color: #071226; background: var(--color_acento); border-color
   .marco_video.hud_oculto:not(:fullscreen) :is(.hud_superior, .hud_horizonte, .hud_reticula) { opacity: 0; }
   .marco_video.hud_oculto:not(:fullscreen) .hud_inferior { display: none; }
 }
+}
+
+/* Teléfono y tableta: el PARO queda fijo abajo, siempre a la vista aunque se desplace la página.
+   La columna del panel no usa la aparición con .revelar aquí: con opacidad 0 (hasta entrar en pantalla)
+   y transform, el PARO fijo quedaría invisible o pegado a la columna; la seguridad gana a la animación */
+@media (max-width: 1024px) {
+  .columna_panel.revelar { opacity: 1; transform: none; transition: none; }
+  .barra_paro {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
+    padding: 10px var(--gutter_lateral) calc(10px + env(safe-area-inset-bottom, 0px));
+    background: var(--color_fondo); border-top: 1px solid var(--color_linea);
+  }
+  .panel_contenido { padding-bottom: calc(120px + env(safe-area-inset-bottom, 0px)); }
+}
 
 /* Táctil: todo lo que se pulsa mide al menos --tam_toque; los mandos de vuelo, más */
 @media (pointer: coarse) {
@@ -741,13 +907,283 @@ kbd.esta_pulsada { color: #071226; background: var(--color_acento); border-color
   .deslizador { height: var(--tam_toque); }
   .boton_mando { min-height: calc(var(--tam_toque) + 12px); }
   .boton_armar { min-height: calc(var(--tam_toque) + 12px); }
-  /* El paro nunca queda chico ni pegado: más alto que el resto y con aire alrededor */
+  /* El paro nunca queda chico: más alto que el resto */
   .boton_paro { min-height: calc(var(--tam_toque) + 20px); }
-  .tarjeta_operacion > .boton_paro { margin-block: 6px; }
   kbd { min-width: 28px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .video_espera_marca, .estado_camara_punto, .hud_en_vivo::before { animation: none !important; }
-  .hud_horizonte, .palanca_perilla, .barra_eje_relleno { transition: none; }
+  .hud_horizonte, .palanca_perilla, .barra_eje_relleno, .barra_motor_relleno { transition: none; }
+}
+
+/* ===== Mapa en vivo y plan de misión (pestaña Mapa · mapa_vivo.js) =====
+   El mapa lo dibuja ../mapa_samati.js (+ ../mapa_samati.css); aquí solo el alto del contenedor y el editor */
+.tarjeta_mapa_vivo, .tarjeta_plan_mision { flex: none; }
+.estado_posicion {
+  font-family: var(--fuente_mono); font-size: var(--texto_xs); letter-spacing: .12em; text-transform: uppercase;
+  padding: 6px 12px; border-radius: 999px; color: var(--color_texto_tenue); border: 1px solid var(--color_linea);
+  transition: color .3s, border-color .3s, background .3s;
+}
+.estado_posicion.esta_en_vivo { color: var(--color_acento_claro); border-color: rgba(111, 180, 255, .45); background: rgba(111, 180, 255, .08); }
+/* El contenedor necesita alto propio (mapa_samati.css); en escritorio escala con la ventana */
+.contenedor_mapa_dron { height: clamp(260px, 46vh, 560px); }
+.datos_posicion {
+  margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 96px), 1fr)); gap: 8px 14px;
+}
+.dato_posicion { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dato_posicion dt { font-family: var(--fuente_mono); font-size: var(--texto_xs); letter-spacing: .1em; text-transform: uppercase; color: var(--color_texto_tenue); }
+.dato_posicion dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.acciones_mapa { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; }
+.acciones_mapa .boton_acceso, .bloque_home_acciones .boton_acceso, .fila_planes_acciones .boton_acceso { padding: 8px 14px; }
+
+.insignia_geocerca {
+  font-family: var(--fuente_mono); font-size: var(--texto_xs); letter-spacing: .08em;
+  padding: 6px 12px; border-radius: 999px; color: var(--color_texto_secundario); border: 1px solid var(--color_linea);
+}
+.bloque_home {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px;
+  padding: 12px 14px; border-radius: 12px; background: rgba(6, 14, 30, .45); border: 1px solid var(--color_linea);
+}
+.bloque_home_textos { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.bloque_home_textos .numero_mono { overflow-wrap: anywhere; }
+.bloque_home_acciones { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+#boton_home_mapa[aria-pressed="true"] { color: var(--color_acento_claro); }
+.fila_altitud { display: grid; grid-template-columns: minmax(0, 1fr) 96px auto; align-items: center; gap: 12px; }
+
+/* Tabla de waypoints: la fila inválida (fuera de la geocerca, altitud o coordenada) va en --color_error */
+.tabla_waypoints_envoltura { max-height: 300px; overflow: auto; border-top: 1px solid var(--color_linea); }
+.tabla_waypoints { width: 100%; border-collapse: collapse; font-family: var(--fuente_mono); font-size: var(--texto_sm); font-variant-numeric: tabular-nums; }
+.tabla_waypoints th {
+  position: sticky; top: 0; z-index: 1; background: var(--color_superficie);
+  text-align: right; font-weight: 500; font-size: var(--texto_xs); letter-spacing: .1em; text-transform: uppercase;
+  color: var(--color_texto_tenue); padding: 8px 6px;
+}
+.tabla_waypoints td { text-align: right; padding: 4px 6px; color: #c3cfe5; border-top: 1px solid rgba(140, 175, 235, .08); white-space: nowrap; }
+.tabla_waypoints :is(th, td):first-child { text-align: left; }
+.tabla_waypoints tr.fila_waypoint_invalido td { color: var(--color_error); background: rgba(255, 110, 90, .06); }
+.tabla_waypoints tr.fila_waypoint_invalido td:first-child { box-shadow: inset 3px 0 0 var(--color_error); }
+.campo_altitud_waypoint { width: 76px; padding: 5px 6px; font-size: var(--texto_sm); }
+.fila_waypoint_invalido .campo_altitud_waypoint { border-color: rgba(255, 130, 110, .5); }
+.boton_quitar_waypoint {
+  width: 30px; height: 30px; border-radius: 8px; cursor: pointer;
+  font-family: var(--fuente_texto); font-size: var(--texto_base); line-height: 1; color: var(--color_texto_secundario);
+  background: transparent; border: 1px solid var(--color_linea); transition: color .2s, border-color .2s, background .2s;
+}
+.boton_quitar_waypoint:hover { color: var(--color_error); border-color: rgba(255, 130, 110, .45); background: rgba(255, 110, 90, .08); }
+.tabla_waypoints_vacia { margin: 0; padding: 12px 6px; font-size: var(--texto_sm); color: var(--color_texto_tenue); }
+.tabla_waypoints_vacia[hidden] { display: none; }
+.cabecera_acciones { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 14px; }
+.resumen_plan { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px; }
+.lista_errores_plan { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.lista_errores_plan:empty { display: none; }
+.lista_errores_plan li {
+  position: relative; padding-left: 16px; font-size: var(--texto_sm); line-height: 1.45; color: var(--color_error);
+}
+.lista_errores_plan li::before {
+  content: ''; position: absolute; left: 2px; top: .55em; width: 6px; height: 6px; border-radius: 50%; background: var(--color_error);
+}
+
+.fila_guardar_plan, .fila_planes_guardados {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 12px;
+  padding-top: 12px; border-top: 1px solid var(--color_linea);
+}
+.fila_guardar_plan > .campo_etiqueta, .fila_planes_guardados > .campo_etiqueta { grid-column: 1 / -1; }
+.tarjeta_panel .fila_guardar_plan .boton_primario { margin-top: 0; padding: 11px 18px; }
+.tarjeta_panel .fila_guardar_plan .boton_primario:disabled:not(.esta_cargando) { cursor: not-allowed; opacity: .45; }
+.fila_planes_guardados { grid-template-columns: minmax(0, 1fr); }
+.fila_planes_guardados .campo_selector { min-width: 0; width: 100%; }
+.tarjeta_plan_mision .boton_texto, .acciones_mapa .boton_texto { align-self: center; }
+.fila_planes_acciones { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.boton_texto_peligro:hover:not(:disabled), .boton_texto_peligro.esta_confirmando { color: var(--color_error); }
+.boton_texto:disabled { opacity: .45; cursor: not-allowed; }
+
+/* Envío: el botón queda desactivado con el motivo debajo; confirmar antes de mandar (comando de vuelo) */
+.bloque_envio_mision { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid var(--color_linea); }
+.boton_enviar_mision, .boton_confirmar_mision {
+  font-family: var(--fuente_texto); font-size: var(--texto_base); font-weight: 600; border-radius: 12px; cursor: pointer;
+  padding: 13px 16px; min-height: var(--tam_toque); transition: background .2s, border-color .2s, color .2s, translate .2s;
+}
+.boton_enviar_mision { color: var(--color_acento_claro); background: rgba(111, 180, 255, .1); border: 1px solid rgba(111, 180, 255, .45); }
+.boton_enviar_mision:hover:not(:disabled) { background: var(--color_acento); color: #071226; translate: 0 -1px; }
+.boton_enviar_mision:disabled { opacity: .45; cursor: not-allowed; }
+.boton_enviar_mision:focus-visible, .boton_confirmar_mision:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(111, 180, 255, .4); }
+.motivo_envio { margin: 0; font-size: var(--texto_sm); line-height: 1.5; color: var(--color_acento_claro); }
+.motivo_envio:empty { display: none; }
+.motivo_envio.esta_bloqueado { color: var(--color_alerta); }
+.confirmacion_mision {
+  display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border-radius: 12px;
+  background: rgba(255, 110, 90, .08); border: 1px solid rgba(255, 130, 110, .45); animation: animacion_entrada .25s ease both;
+}
+.confirmacion_mision[hidden] { display: none; }
+.confirmacion_mision p { margin: 0; font-size: var(--texto_md); line-height: 1.5; color: var(--color_texto); }
+.confirmacion_mision_acciones { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; }
+.boton_confirmar_mision { color: #071226; background: var(--color_error); border: 1px solid var(--color_error); }
+.boton_confirmar_mision:hover { background: color-mix(in srgb, var(--color_error) 85%, var(--color_texto)); }
+
+
+@media (max-width: 480px) {
+  .contenedor_mapa_dron { height: min(62vh, 340px); }
+  /* En teléfono la tabla deja latitud y longitud al mapa: número, altitud, distancia y quitar */
+  .tabla_waypoints :is(th, td):nth-child(2), .tabla_waypoints :is(th, td):nth-child(3) { display: none; }
+  .fila_altitud { grid-template-columns: minmax(0, 1fr) 88px; }
+  .fila_altitud .boton_texto { grid-column: 1 / -1; justify-self: start; }
+  .fila_guardar_plan { grid-template-columns: minmax(0, 1fr); }
+  .pestana_control { padding-inline: 6px; font-size: var(--texto_sm); }
+}
+
+@media (pointer: coarse) {
+  .boton_quitar_waypoint { width: var(--tam_toque); height: var(--tam_toque); }
+}
+
+/* ===== Distribución por pestaña en escritorio (pantalla única) =====
+   Peor caso que debe caber: Estado del vuelo visible (telemetría con "vuelo") y pestaña Banco (modo banco). */
+@media (width > 1024px) and (height >= 600px) {
+  .vista_control { --alto_estado_vuelo: clamp(112px, 15vh, 150px); }   /* lo que ocupa la tarjeta de estado bajo el vídeo */
+
+  /* Vuelo con Estado del vuelo: el 4:3 del vídeo se calcula con el alto que le deja la tarjeta de estado */
+  .cuadricula_control:has(#tarjeta_estado_vuelo:not([hidden])) {
+    grid-template-columns: minmax(0, calc((87.4vh - var(--alto_barra_panel) - 84px - var(--alto_estado_vuelo)) * 4 / 3 + 2 * clamp(16px, 1.4vw, 26px) + 2px)) minmax(440px, 1fr);
+  }
+  .columna_video { justify-content: flex-start; }
+
+  /* ----- Estado del vuelo (columna del vídeo) ----- */
+  .tarjeta_estado_vuelo { padding-block: clamp(8px, 1.2vh, 14px); gap: clamp(6px, .9vh, 10px); container: estado_vuelo / inline-size; }
+  .tarjeta_estado_vuelo .insignia_estado_vuelo { padding: 3px 10px; }
+  .datos_vuelo { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px 14px; }
+  .dato_vuelo dt { line-height: 1.3; }
+  .dato_vuelo dd { line-height: 1.35; }
+  .barra_motor { height: 6px; }
+
+  /* ----- Banco: aviso, selector de prueba y UNA prueba a la vez, apilado en la columna del panel ----- */
+  .aviso_banco { padding: 8px 14px; font-size: var(--texto_sm); line-height: 1.45; }
+  .pestanas_banco { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); align-self: stretch; flex: none; }
+  .pestana_grupo_banco { padding-block: clamp(5px, 1vh - 1px, 9px); padding-inline: 6px; }
+  .grupo_banco:not(.esta_activo) { display: none; }
+  .grupo_banco { min-height: 0; gap: var(--hueco_columna); }
+  .tarjeta_banco { gap: var(--hueco_tarjeta); }
+  .tarjeta_banco .nota_control { font-size: var(--texto_xs); line-height: 1.45; }
+  .tarjeta_banco_motor > .control_rango { gap: 2px; }
+  .tarjeta_banco_motor > .boton_mantener { padding-block: clamp(10px, 1.6vh, 16px); min-height: 0; }
+  /* Calibración: pasos en lista vertical; número, nombre y botón en una línea y la explicación debajo */
+  .casilla_confirmacion { font-size: var(--texto_sm); line-height: 1.4; }
+  .casilla_confirmacion input { margin-top: 1px; }
+  .pasos_calibracion { gap: 8px; }
+  .paso_calibracion {
+    grid-template-columns: 24px minmax(0, 1fr) auto; align-items: center; gap: 4px 10px;
+    padding: clamp(7px, 1.1vh, 12px) 12px;
+  }
+  .paso_calibracion_cuerpo { display: contents; }
+  .paso_calibracion_cuerpo > strong { grid-column: 2; grid-row: 1; }
+  .paso_calibracion_cuerpo > .boton_acceso { grid-column: 3; grid-row: 1; padding: 5px 12px; font-size: var(--texto_sm); }
+  .paso_calibracion_cuerpo > p { grid-column: 2 / -1; grid-row: 2; font-size: var(--texto_xs); line-height: 1.45; }
+  .paso_calibracion_numero { width: 24px; height: 24px; font-size: var(--texto_xs); }
+  #boton_cancelar_calibracion { align-self: flex-start; font-size: var(--texto_sm); }
+  /* Tabla de empuje: las 8 columnas caben en la columna del panel (campos estrechos, sin desplazamiento lateral) */
+  .tarjeta_banco_empuje .tabla_desplazable { overflow: visible; }
+  .tabla_empuje { min-width: 0; table-layout: fixed; }
+  .tabla_empuje th, .tabla_empuje td { padding: 3px 2px; }
+  .tabla_empuje th { font-size: 11px; letter-spacing: .02em; text-align: center; }
+  .tabla_empuje :is(thead th, tbody th):first-child { width: 2.6em; text-align: left; }
+  .campo_empuje { padding: 5px 3px; font-size: var(--texto_xs); text-align: center; }
+  .tarjeta_banco_empuje .acciones_pid { padding-top: 0; }
+
+  /* ----- PID y Registro: misma columna que Vuelo; ganancias arriba y resumen debajo ----- */
+  .resumen_pid { grid-template-columns: minmax(0, 1fr); }
+
+  /* ----- Mapa: el MAPA toma el sitio grande del vídeo; el vídeo queda en miniatura junto a Estado del vuelo y la
+     columna del panel es el plan de misión. Solo CSS (las columnas y la pestaña pasan a display: contents): ni el mapa
+     ni la imagen del vídeo se recrean; el ResizeObserver de mapa_vivo.js llama a map.resize() al cambiar el tamaño. ----- */
+  .cuadricula_control:has(#panel_mapa:not([hidden])) {
+    --ancho_mini: clamp(200px, 16vw, 320px);
+    grid-template-rows: auto minmax(0, 1fr) auto; row-gap: var(--hueco_columna);
+    grid-template-areas: "mapa pestanas" "mapa plan" "abajo plan";
+  }
+  .cuadricula_control:has(#panel_mapa:not([hidden])) :is(.columna_control, #panel_mapa) { display: contents; }
+  .cuadricula_control:has(#panel_mapa:not([hidden])) .pestanas_control { grid-area: pestanas; }
+  .tarjeta_mapa_vivo { grid-area: mapa; min-height: 0; }
+  .tarjeta_plan_mision { grid-area: plan; min-height: 0; container: plan_mision / inline-size; }
+  .cuadricula_control:has(#panel_mapa:not([hidden])) .tarjeta_video {
+    grid-area: abajo; justify-self: start; align-self: stretch; width: var(--ancho_mini); padding: 6px; gap: 0;
+  }
+  .cuadricula_control:has(#panel_mapa:not([hidden])) .tarjeta_video > :not(.marco_video) { display: none; }
+  .cuadricula_control:has(#panel_mapa:not([hidden])) .tarjeta_video .marco_video { min-height: 0; }
+  .cuadricula_control:has(#panel_mapa:not([hidden])) :is(.hud_inferior, .hud_reticula, .hud_horizonte, #hud_estadisticas) { display: none; }
+  .cuadricula_control:has(#panel_mapa:not([hidden])) .tarjeta_estado_vuelo {
+    grid-area: abajo; justify-self: end; width: calc(100% - var(--ancho_mini) - var(--hueco_columna));
+  }
+  /* Sin Estado del vuelo (dron grande) la miniatura se queda sola abajo a la izquierda */
+  .tarjeta_plan_mision .ajustes_camara { padding-top: var(--hueco_tarjeta); }
+  .tarjeta_mapa_vivo > *, .tarjeta_plan_mision > * { flex-shrink: 0; }
+  .tarjeta_mapa_vivo > .contenedor_mapa_dron { flex: 1 1 0; height: auto; min-height: 160px; }
+  /* Datos de posición en una franja bajo el mapa */
+  .datos_posicion { grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 4px 18px; }
+  .dato_posicion { flex-direction: row; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .dato_posicion dd { font-size: var(--texto_xs); white-space: nowrap; overflow-wrap: normal; }
+  .acciones_mapa { gap: 8px 14px; }
+  .acciones_mapa .boton_acceso, .bloque_home_acciones .boton_acceso, .fila_planes_acciones .boton_acceso { padding: 6px 12px; }
+  .estado_posicion, .insignia_geocerca { padding: 3px 10px; }
+  .bloque_home { padding: 8px 12px; gap: 6px 12px; }
+  .bloque_home_acciones { gap: 6px 12px; }
+  .fila_altitud { gap: 10px; }
+  .fila_altitud .campo_numero { padding-block: 5px; }
+  .tarjeta_plan_mision > .tabla_waypoints_envoltura { flex: 1 1 0; min-height: 76px; max-height: none; }
+  .tabla_waypoints th { padding: 5px 6px; }
+  .tabla_waypoints td { padding: 2px 6px; }
+  .campo_altitud_waypoint { padding: 2px 6px; }
+  .boton_quitar_waypoint { width: 24px; height: 24px; font-size: var(--texto_md); }
+  .lista_errores_plan { max-height: 5.8em; overflow-y: auto; scrollbar-width: thin; }
+  .fila_guardar_plan, .fila_planes_guardados, .bloque_envio_mision { padding-top: var(--hueco_tarjeta); gap: 6px 10px; }
+  .tarjeta_panel .fila_guardar_plan .boton_primario { padding: 8px 14px; }
+  .fila_guardar_plan .campo_entrada, .fila_planes_guardados .campo_selector { padding-top: 7px; padding-bottom: 7px; }
+  /* Envío: tipo de misión y botón en una fila */
+  .bloque_envio_mision { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; }
+  .bloque_envio_mision > :not(.selector_segmentos, .boton_enviar_mision) { grid-column: 1 / -1; }
+  .bloque_envio_mision .selector_segmentos legend { display: none; }
+  .boton_enviar_mision { padding: 8px 12px; min-height: 0; font-size: var(--texto_md); }
+}
+
+/* Estado del vuelo angosto (columna del vídeo fuera de Vuelo): datos y motores en dos columnas, nombre y valor en una línea */
+@container estado_vuelo (max-width: 480px) {
+  .datos_vuelo { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 14px; }
+  .motores_vuelo { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; }
+}
+/* Calibración angosta: pasos uno debajo del otro */
+@container calibracion (max-width: 520px) {
+  .pasos_calibracion { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Teléfono y tableta: el PARO fijo abajo es parte de la pestaña Vuelo. Su aparición es solo de opacidad: un transform
+   en la pestaña haría que el PARO fijo se moviera con ella durante la animación */
+@media (max-width: 1024px) {
+  #panel_vuelo { animation-name: animacion_aparicion; }
+  .panel_contenido:not(:has(#panel_vuelo:not([hidden]))) { padding-bottom: 56px; }
+}
+
+/* Planes guardados (plegable con el estilo de "Ajustes de imagen"): sin línea propia dentro del plegable */
+.planes_guardados .fila_planes_guardados { border-top: none; padding-top: 10px; grid-template-columns: minmax(0, 1fr) auto; }
+.planes_guardados .fila_planes_guardados > .campo_etiqueta {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap; border: 0;
+}
+.planes_guardados .fila_planes_guardados > .campo_selector { grid-column: 1 / -1; }
+
+/* Tarjeta del plan angosta (pestaña Mapa en escritorio, junto al mapa): la tabla deja latitud y longitud al mapa
+   (como en teléfono), la geocerca queda en el resumen y home, altitud y botones van en menos líneas */
+@container plan_mision (max-width: 420px) {
+  .insignia_geocerca { display: none; }
+  .bloque_home_acciones { column-gap: 10px; }
+  .bloque_home_acciones :is(.boton_acceso, .boton_texto) { font-size: var(--texto_sm); }
+  .bloque_envio_mision { grid-template-columns: auto minmax(0, 1fr); }
+  .boton_enviar_mision { font-size: var(--texto_sm); padding-inline: 10px; }
+  .segmento span { padding-inline: 10px; }
+  .tabla_waypoints :is(th, td):nth-child(2), .tabla_waypoints :is(th, td):nth-child(3) { display: none; }
+  .bloque_home_textos { flex-direction: row; flex-wrap: wrap; align-items: baseline; column-gap: 10px; }
+  .bloque_home_textos .texto_ayuda { flex-basis: 100%; }
+  .fila_altitud { grid-template-columns: auto 68px auto; justify-content: start; }
+  /* "Nombre del plan" queda en el texto de ejemplo del campo; la etiqueta sigue para lectores de pantalla */
+  .fila_guardar_plan > .campo_etiqueta {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap; border: 0;
+  }
 }

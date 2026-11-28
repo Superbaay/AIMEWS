@@ -1,0 +1,42 @@
+/* ===== Mapa de prueba (sin barra lateral: no hay sesión) ===== */
+.contenido_mapa_prueba { padding-top: calc(var(--alto_barra_panel) + max(40px, var(--espacio_5))); }
+
+.cuadricula_mapa_prueba {
+  display: grid; gap: 20px;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  align-items: start;
+}
+.columna_datos_prueba { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+
+.tarjeta_mapa_prueba .tarjeta_componente_cabecera { gap: 12px; flex-wrap: wrap; }
+.acciones_mapa_prueba { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.acciones_mapa_prueba .boton_acceso { padding: 6px 14px; font-size: var(--texto_sm); }
+
+.contenedor_mapa_prueba { height: clamp(360px, 62vh, 720px); }
+.nota_mapa_prueba { margin: 0; font-size: var(--texto_sm); color: var(--color_texto_tenue); line-height: 1.5; overflow-wrap: anywhere; }
+
+.tabla_envoltura_prueba { overflow-x: auto; }
+.tabla_waypoints_prueba { width: 100%; border-collapse: collapse; font-size: var(--texto_sm); }
+.tabla_waypoints_prueba th, .tabla_waypoints_prueba td {
+  padding: 7px 8px; text-align: right; border-bottom: 1px solid var(--color_linea); white-space: nowrap;
+}
+.tabla_waypoints_prueba th:first-child, .tabla_waypoints_prueba td:first-child { text-align: left; }
+.tabla_waypoints_prueba th {
+  font-family: var(--fuente_mono); font-size: var(--texto_xs); font-weight: 500;
+  letter-spacing: .08em; text-transform: uppercase; color: var(--color_texto_tenue);
+}
+.tabla_waypoints_prueba td { font-family: var(--fuente_mono); color: var(--color_texto_secundario); }
+.fila_waypoint_invalido td { color: var(--color_error); }
+
+.interruptor_prueba { display: flex; align-items: center; gap: 10px; font-size: var(--texto_sm); color: var(--color_texto_secundario); cursor: pointer; }
+.interruptor_prueba input { width: 18px; height: 18px; accent-color: var(--color_acento); }
+
+@media (max-width: 1024px) {
+  .cuadricula_mapa_prueba { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 768px) {
+  .contenido_mapa_prueba { padding-top: calc(var(--alto_barra_panel) + 28px); }
+}
+@media (max-width: 480px) {
+  .contenedor_mapa_prueba { height: clamp(320px, 58vh, 520px); }
+}

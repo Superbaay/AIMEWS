@@ -1,21 +1,173 @@
-/* ===== Misiones y alertas ===== */
-.filtro_compacto { width: auto; padding: 6px 12px; font-size: var(--texto_sm); }
+/* ===== Misiones, rutas y alertas · tablero =====
+   Escritorio (≥ 900 px): la página cabe en la ventana. El mapa ocupa el área principal y a la derecha va un
+   panel con tres secciones (Rutas, Misiones, Alertas); solo las listas se desplazan dentro de sí mismas.
+   Teléfono (< 900 px): mapa arriba y secciones debajo, con desplazamiento normal de la página. */
 
+/* Texto solo para lectores de pantalla (el título de la página no se ve) */
+.solo_lectores {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;
+  clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0;
+}
+
+.tablero_misiones {
+  /* El naranja de 0.30–0.60 m no tiene variable en styless.css: se declara aquí con el valor del contrato §3 */
+  --color_profundidad_media: #ff9f5a;
+  --fondo_flotante: rgba(10, 20, 40, .9);
+  --sombra_flotante: 0 14px 34px -16px rgba(0, 0, 0, .85);
+  display: grid; gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* Al llevar algo a la vista (teléfono), que no quede debajo de la barra superior fija */
+.tablero_misiones [id] { scroll-margin-top: calc(var(--alto_barra_panel) + 12px); }
+
+/* ===== Mapa ===== */
+.tablero_mapa { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+.mapa_marco { position: relative; min-width: 0; }
+.mapa_alertas_contenedor { height: clamp(320px, 58vh, 520px); }
+.tablero_mapa.esta_editando .mapa_alertas_contenedor { border-color: rgba(111, 180, 255, .5); }
+/* Fijar home: cruz en vez de la mano de arrastre */
+.mapa_fijando_home .maplibregl-canvas-container.maplibregl-interactive { cursor: crosshair; }
+
+/* Leyenda compacta sobre el mapa (arriba a la izquierda) */
+.mapa_leyenda {
+  position: absolute; top: 12px; left: 12px; z-index: 2; max-width: min(230px, calc(100% - 80px));
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 10px 14px 12px; border-radius: 12px;
+  background: var(--fondo_flotante); border: 1px solid var(--color_linea); box-shadow: var(--sombra_flotante);
+}
+.mapa_leyenda .etiqueta_mono { font-size: var(--texto_xs); letter-spacing: .12em; }
+.mapa_leyenda_resumen { font-family: var(--fuente_titulos); font-weight: 600; font-size: var(--texto_lg); line-height: 1.2; color: var(--color_texto); }
+.leyenda_profundidad {
+  margin: 2px 0 0; padding: 6px 0 0; list-style: none; border-top: 1px solid var(--color_linea);
+  display: flex; flex-direction: column; gap: 5px;
+  font-size: var(--texto_xs); color: var(--color_texto_secundario);
+}
+.leyenda_profundidad_item { display: flex; align-items: center; gap: 9px; line-height: 1.25; }
+/* Muestra = relleno al 35 % y borde sólido, como la zona en el mapa */
+.leyenda_profundidad_muestra {
+  width: 13px; height: 13px; border-radius: 4px; flex: none;
+  border: 2px solid currentColor; background: color-mix(in srgb, currentColor 35%, transparent);
+}
+.leyenda_profundidad_baja { color: var(--color_alerta); }
+.leyenda_profundidad_media { color: var(--color_profundidad_media); }
+.leyenda_profundidad_alta { color: var(--color_error); }
+.leyenda_profundidad_ruta { width: 13px; flex: none; border-top: 3px solid var(--color_acento); border-radius: 2px; }
+
+/* Avisos del mapa: abajo al centro, por encima de la escala y la atribución */
+.mapa_avisos {
+  position: absolute; left: 50%; bottom: 40px; z-index: 2; transform: translateX(-50%);
+  width: max-content; max-width: calc(100% - 32px);
+  display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none;
+}
+.mapa_aviso {
+  pointer-events: auto; margin: 0; display: flex; align-items: center; gap: 14px; max-width: 100%;
+  padding: 8px 16px; border-radius: 999px; text-align: center;
+  font-size: var(--texto_sm); line-height: 1.35; color: var(--color_texto_secundario);
+  background: var(--fondo_flotante); border: 1px solid var(--color_linea); box-shadow: var(--sombra_flotante);
+}
+.mapa_aviso[hidden] { display: none; }
+.mapa_aviso_texto { color: var(--color_texto); min-width: 0; overflow-wrap: anywhere; }
+.mapa_aviso .boton_texto { font-size: var(--texto_sm); color: var(--color_acento_claro); flex: none; align-self: center; }
+.mapa_aviso .boton_texto:hover { color: var(--color_texto); }
+.mapa_aviso_editor { color: var(--color_acento_claro); border-color: rgba(111, 180, 255, .4); }
+.mapa_aviso_resaltado { color: #071226; background: var(--color_acento); border-color: var(--color_acento); font-weight: 500; }
+
+/* Detalle de la zona: tarjeta flotante a la derecha, junto a los botones de zoom */
+.detalle_zona { min-width: 0; }
+.detalle_zona[hidden] { display: none; }
+.detalle_zona .tarjeta_mision_fila .boton_texto { font-size: var(--texto_sm); align-self: center; }
+.detalle_zona_foto {
+  display: block; width: 100%; padding: 0; border: 1px solid var(--color_linea); border-radius: 10px;
+  background: var(--color_fondo); overflow: hidden; cursor: zoom-in; text-align: left;
+  transition: border-color .2s var(--curva_suave);
+}
+.detalle_zona_foto:hover { border-color: var(--color_acento); }
+.detalle_zona_foto:focus-visible { outline: 2px solid var(--color_acento); outline-offset: 2px; }
+.detalle_zona_foto img { display: block; width: 100%; height: auto; max-height: 200px; object-fit: cover; }
+.detalle_zona_foto span { display: block; padding: 12px; }
+.nota_detalle_zona { margin: 0; font-size: var(--texto_sm); color: var(--color_texto_secundario); line-height: 1.5; }
+.nota_detalle_zona_error { color: var(--color_error); }
+
+/* ===== Panel lateral con secciones ===== */
+.tablero_lateral {
+  min-width: 0; display: flex; flex-direction: column; gap: 14px;
+  padding: 14px; border-radius: 18px;
+  background: var(--color_superficie); border: 1px solid var(--color_linea);
+}
+.pestanas_misiones {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 4px; flex: none;
+  border-radius: 12px; background: rgba(6, 14, 30, .55); border: 1px solid var(--color_linea);
+}
+.pestana_misiones {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-width: 0;
+  font-family: var(--fuente_texto); font-size: var(--texto_md); font-weight: 500; color: var(--color_texto_secundario);
+  background: transparent; border: none; border-radius: 9px; padding: 9px 10px; cursor: pointer;
+  transition: background .25s, color .25s;
+}
+.pestana_misiones:hover { color: var(--color_texto); background: rgba(111, 180, 255, .08); }
+.pestana_misiones[aria-selected="true"], .pestana_misiones[aria-selected="true"]:hover { background: var(--color_acento); color: #071226; }
+.pestana_misiones:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(111, 180, 255, .4); }
+.contador_pestana {
+  min-width: 22px; padding: 1px 7px; border-radius: 999px; text-align: center;
+  font-family: var(--fuente_mono); font-size: var(--texto_xs); line-height: 1.5;
+  color: var(--color_texto_secundario); background: rgba(140, 175, 235, .12);
+}
+.contador_pestana_activo { color: #071226; background: var(--color_error); }
+.pestana_misiones[aria-selected="true"] .contador_pestana:not(.contador_pestana_activo) { color: #071226; background: rgba(7, 18, 38, .16); }
+
+.panel_misiones { min-height: 0; display: flex; flex-direction: column; }
+.panel_misiones[hidden] { display: none; }
+.vista_seccion { min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+.vista_seccion[hidden] { display: none; }
+.cabecera_seccion { display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap; }
+.cabecera_seccion_textos { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.cabecera_seccion .boton_texto { font-size: var(--texto_sm); align-self: center; }
+.boton_compacto { padding: 7px 16px; font-size: var(--texto_sm); white-space: nowrap; }
+.filtro_compacto { width: auto; padding: 6px 12px; font-size: var(--texto_sm); }
+.estado_lista { margin: 0; font-size: var(--texto_md); line-height: 1.5; color: var(--color_texto_tenue); }
+.nota_volar {
+  margin: 0; padding-top: 10px; border-top: 1px solid var(--color_linea);
+  font-size: var(--texto_sm); line-height: 1.45; color: var(--color_texto_tenue);
+}
+.nota_volar a { color: var(--color_acento_claro); text-decoration: underline; text-underline-offset: 3px; }
+.nota_volar a:hover { color: var(--color_acento_hover); }
+
+/* Guía mientras no hay rutas */
+.guia_rutas { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 10px; }
+.guia_rutas_paso {
+  display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: start; gap: 12px;
+  padding: 12px 14px; border-radius: 14px; background: rgba(6, 14, 30, .45); border: 1px solid var(--color_linea);
+  font-size: var(--texto_sm); line-height: 1.5; color: var(--color_texto_secundario);
+}
+.guia_rutas_paso strong { color: var(--color_texto); font-weight: 500; }
+.guia_rutas_numero {
+  width: 28px; height: 28px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+  font-family: var(--fuente_mono); font-size: var(--texto_sm); color: var(--color_acento_claro);
+  background: rgba(111, 180, 255, .12); border: 1px solid rgba(111, 180, 255, .45);
+}
+
+/* ===== Listas (rutas, misiones y alertas) ===== */
 .lista_misiones {
   margin: 0; padding: 0 4px 0 0; list-style: none;
   display: flex; flex-direction: column; gap: 10px;
-  max-height: max(560px, 60vh); overflow-y: auto;
+  scrollbar-width: thin; scrollbar-color: rgba(140, 175, 235, .3) transparent;
 }
+.lista_misiones:empty { display: none; }
 .tarjeta_mision {
-  display: flex; flex-direction: column; gap: 8px;
+  display: flex; flex-direction: column; gap: 7px;
   padding: 12px 14px; border-radius: 14px;
   background: rgba(6, 14, 30, .45); border: 1px solid var(--color_linea);
+  transition: border-color .2s;
 }
 .tarjeta_mision_fila { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.tarjeta_mision_titulo { font-size: var(--texto_base); font-weight: 500; overflow-wrap: anywhere; }
+.tarjeta_mision_titulo { font-size: var(--texto_base); font-weight: 500; overflow-wrap: anywhere; min-width: 0; }
 .tarjeta_mision_detalle { font-size: var(--texto_sm); color: var(--color_texto_tenue); overflow-wrap: anywhere; }
-.tarjeta_mision_acciones { display: flex; gap: 8px; flex-wrap: wrap; }
-.tarjeta_mision_acciones .boton_acceso { padding: 6px 12px; font-size: var(--texto_sm); }
+.tarjeta_mision_acciones { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 2px; }
+.tarjeta_mision_acciones .boton_acceso { padding: 5px 12px; font-size: var(--texto_sm); }
+.tarjeta_mision_acciones .boton_texto { font-size: var(--texto_sm); margin-left: auto; align-self: center; }
+/* Misión o ruta dibujada en el mapa */
+.tarjeta_mision_elegida { border-color: var(--color_acento); box-shadow: inset 3px 0 0 var(--color_acento); }
 
 /* Alerta pendiente: borde en el color de error para que se note entre las demás */
 .tarjeta_alerta_pendiente { border-color: rgba(255, 130, 110, .45); background: rgba(255, 110, 90, .05); }
@@ -29,15 +181,89 @@
 .insignia_estado_pendiente, .insignia_estado_abortada, .insignia_estado_rechazada { color: var(--color_error); border-color: rgba(255, 130, 110, .4); }
 .insignia_estado_en_curso, .insignia_estado_enviada { color: var(--color_acento_claro); border-color: rgba(111, 180, 255, .45); }
 
-/* ===== Detalle: tabla de lecturas por waypoint ===== */
-#detalle_mision { margin-top: 20px; display: flex; flex-direction: column; gap: 14px; }
-.tabla_envoltura { overflow-x: auto; }
-.tabla_lecturas { width: 100%; border-collapse: collapse; font-size: var(--texto_sm); }
-.tabla_lecturas th, .tabla_lecturas td { padding: 8px 10px; text-align: right; border-bottom: 1px solid var(--color_linea); white-space: nowrap; }
+.boton_texto_peligro:hover:not(:disabled), .boton_texto_peligro.esta_confirmando { color: var(--color_error); }
+.boton_texto.esta_confirmando { color: var(--color_error); }
+.boton_texto:disabled { opacity: .45; cursor: not-allowed; }
+
+/* ===== Lecturas de una misión ===== */
+.tabla_envoltura { overflow: auto; min-height: 0; border-top: 1px solid var(--color_linea); }
+.tabla_lecturas { width: 100%; border-collapse: collapse; font-size: var(--texto_sm); font-variant-numeric: tabular-nums; }
+.tabla_lecturas th, .tabla_lecturas td { padding: 7px 6px; text-align: right; border-bottom: 1px solid var(--color_linea); white-space: nowrap; }
 .tabla_lecturas th:first-child, .tabla_lecturas td:first-child { text-align: left; }
-.tabla_lecturas th { font-family: var(--fuente_mono); font-size: var(--texto_xs); letter-spacing: .08em; text-transform: uppercase; color: #7d8fb2; font-weight: 500; }
+.tabla_lecturas th {
+  position: sticky; top: 0; background: var(--color_superficie); white-space: normal; line-height: 1.3; vertical-align: bottom;
+  font-family: var(--fuente_mono); font-size: var(--texto_xs); letter-spacing: .06em; text-transform: uppercase; color: #7d8fb2; font-weight: 500;
+}
 .tabla_lecturas td { font-family: var(--fuente_mono); color: var(--color_texto_secundario); }
 .fila_alerta td { color: var(--color_error); }
+.nota_resultado { margin: 0; font-size: var(--texto_sm); color: var(--color_acento_claro); }
+.nota_resultado:empty { display: none; }
+.nota_resultado_error { color: var(--color_error); }
+
+/* ===== Editor de rutas ===== */
+.editor_ruta { gap: 10px; }
+.bloque_home {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap;
+  padding: 10px 12px; border-radius: 12px; background: rgba(6, 14, 30, .45); border: 1px solid var(--color_linea);
+}
+.bloque_home_textos { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.bloque_home_textos .numero_mono { overflow-wrap: anywhere; }
+#boton_fijar_home[aria-pressed="true"] { color: #071226; background: var(--color_acento); border-color: var(--color_acento); }
+.fila_altitud { display: grid; grid-template-columns: minmax(0, 1fr) 84px auto; align-items: center; gap: 10px; }
+.fila_altitud .boton_texto { font-size: var(--texto_sm); align-self: center; }
+.campo_numero { padding: 7px 10px; font-size: var(--texto_sm); }
+
+/* Tabla de waypoints: la fila inválida (fuera de la geocerca, altitud o coordenada) va en --color_error */
+.tabla_waypoints_envoltura {
+  overflow: auto; border-top: 1px solid var(--color_linea); border-bottom: 1px solid var(--color_linea);
+  scrollbar-width: thin; scrollbar-color: rgba(140, 175, 235, .3) transparent;
+}
+.tabla_waypoints { width: 100%; border-collapse: collapse; font-family: var(--fuente_mono); font-size: var(--texto_xs); font-variant-numeric: tabular-nums; }
+.tabla_waypoints th {
+  position: sticky; top: 0; z-index: 1; background: var(--color_superficie);
+  text-align: right; font-weight: 500; letter-spacing: .08em; text-transform: uppercase;
+  color: var(--color_texto_tenue); padding: 7px 4px;
+}
+.tabla_waypoints td { text-align: right; padding: 3px 4px; color: #c3cfe5; border-top: 1px solid rgba(140, 175, 235, .08); white-space: nowrap; }
+.tabla_waypoints :is(th, td):first-child { text-align: left; padding-left: 8px; }
+.tabla_waypoints tr.fila_waypoint_invalido td { color: var(--color_error); background: rgba(255, 110, 90, .07); }
+.tabla_waypoints tr.fila_waypoint_invalido td:first-child { box-shadow: inset 3px 0 0 var(--color_error); }
+.campo_altitud_waypoint { width: 64px; padding: 4px 6px; font-size: var(--texto_xs); font-family: var(--fuente_mono); }
+.fila_waypoint_invalido .campo_altitud_waypoint { border-color: rgba(255, 130, 110, .5); }
+.boton_quitar_waypoint {
+  width: 26px; height: 26px; border-radius: 8px; cursor: pointer;
+  font-family: var(--fuente_texto); font-size: var(--texto_md); line-height: 1; color: var(--color_texto_secundario);
+  background: transparent; border: 1px solid var(--color_linea); transition: color .2s, border-color .2s, background .2s;
+}
+.boton_quitar_waypoint:hover { color: var(--color_error); border-color: rgba(255, 130, 110, .45); background: rgba(255, 110, 90, .08); }
+.tabla_waypoints_vacia { margin: 0; padding: 12px 8px; font-size: var(--texto_sm); color: var(--color_texto_tenue); }
+.tabla_waypoints_vacia[hidden] { display: none; }
+
+.resumen_ruta { display: flex; align-items: center; justify-content: space-between; gap: 6px 14px; flex-wrap: wrap; }
+.resumen_ruta_texto { margin: 0; font-family: var(--fuente_mono); font-size: var(--texto_xs); letter-spacing: .04em; color: var(--color_texto_secundario); }
+.resumen_ruta_texto.esta_error { color: var(--color_error); }
+.resumen_ruta .boton_texto { font-size: var(--texto_sm); align-self: center; }
+.lista_errores_plan {
+  margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; flex: none;
+  max-height: 96px; overflow-y: auto;
+}
+.lista_errores_plan:empty { display: none; }
+.lista_errores_plan li { position: relative; padding-left: 16px; font-size: var(--texto_sm); line-height: 1.4; color: var(--color_error); }
+.lista_errores_plan li::before {
+  content: ''; position: absolute; left: 2px; top: .55em; width: 6px; height: 6px; border-radius: 50%; background: var(--color_error);
+}
+
+.fila_guardar_ruta {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 10px;
+  padding-top: 10px; border-top: 1px solid var(--color_linea);
+}
+.fila_guardar_ruta > .campo_etiqueta { grid-column: 1 / -1; }
+.fila_guardar_ruta .campo_entrada { padding: 10px 12px; font-size: var(--texto_md); }
+.fila_guardar_ruta .boton_primario { padding: 10px 16px; font-size: var(--texto_md); white-space: nowrap; }
+.fila_guardar_ruta .boton_primario:disabled:not(.esta_cargando) { cursor: not-allowed; opacity: .45; }
+.motivo_guardar { margin: 0; font-size: var(--texto_sm); line-height: 1.45; color: var(--color_acento_claro); }
+.motivo_guardar:empty { display: none; }
+.motivo_guardar.esta_bloqueado { color: var(--color_alerta); }
 
 /* ===== Foto de la alerta ===== */
 .dialogo_foto {
@@ -46,3 +272,71 @@
 }
 .dialogo_foto::backdrop { background: rgba(2, 6, 16, .7); }
 .dialogo_foto img { display: block; max-width: 100%; height: auto; border-radius: 8px; margin-bottom: 12px; }
+
+/* ===== Teléfono y tablet angosta: apilado ===== */
+@media (max-width: 899px) {
+  .detalle_zona { background: var(--color_superficie); }
+  .tabla_waypoints_envoltura { max-height: 260px; }
+  .lista_errores_plan { max-height: none; }
+}
+/* Teléfono: la leyenda baja debajo del mapa en una franja, para no tapar media pantalla del mapa */
+@media (max-width: 600px) {
+  .mapa_leyenda {
+    position: static; max-width: none; margin-top: 10px; box-shadow: none; background: var(--color_superficie);
+    display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 4px 12px;
+  }
+  .mapa_leyenda_resumen { font-size: var(--texto_md); text-align: right; }
+  .leyenda_profundidad { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; gap: 6px 14px; }
+  /* Sin la leyenda encima, los avisos van arriba a la izquierda del mapa (a la derecha quedan los botones de zoom) */
+  .mapa_avisos { top: 8px; bottom: auto; left: 8px; transform: none; align-items: flex-start; max-width: calc(100% - 72px); }
+}
+@media (max-width: 480px) {
+  .tablero_lateral { padding: 10px; border-radius: 14px; }
+  .mapa_aviso { border-radius: 14px; padding: 7px 12px; }
+  /* En teléfono la tabla deja latitud y longitud al mapa: número, altitud, distancia y quitar */
+  .tabla_waypoints :is(th, td):nth-child(2), .tabla_waypoints :is(th, td):nth-child(3) { display: none; }
+  .fila_guardar_ruta { grid-template-columns: minmax(0, 1fr); }
+  .tarjeta_mision_acciones .boton_texto { margin-left: 0; }
+}
+
+/* ===== Escritorio: tablero en una sola pantalla ===== */
+@media (min-width: 900px) {
+  .pagina_misiones .panel_contenido {
+    height: calc(100vh - var(--alto_barra_panel)); overflow: hidden;
+    padding: clamp(10px, 1.8vh, 24px) max(20px, var(--espacio_3));
+  }
+  .tablero_misiones {
+    height: 100%; max-width: var(--ancho_max_contenido); margin-inline: auto;
+    grid-template-columns: minmax(0, 1fr) clamp(300px, 29vw, 500px);
+    gap: max(14px, var(--espacio_2));
+  }
+  /* Sin el desplazamiento de .revelar: el translateY asomaría scroll en un tablero que mide justo la ventana */
+  .tablero_misiones .revelar { transform: none; }
+
+  .tablero_mapa { min-height: 0; height: 100%; display: block; }
+  .mapa_marco { height: 100%; }
+  .mapa_alertas_contenedor { height: 100%; border-radius: 18px; }
+  .detalle_zona {
+    position: absolute; top: 12px; right: 58px; z-index: 3;
+    width: min(300px, calc(100% - 300px)); min-width: 240px; max-height: calc(100% - 64px); overflow-y: auto;
+    background: var(--fondo_flotante); box-shadow: var(--sombra_flotante);
+    scrollbar-width: thin; scrollbar-color: rgba(140, 175, 235, .3) transparent;
+  }
+
+  .tablero_lateral { min-height: 0; overflow: hidden; padding: clamp(10px, 1.6vh, 18px); gap: clamp(10px, 1.4vh, 16px); }
+  .panel_misiones { flex: 1 1 0; }
+  .vista_seccion { flex: 1 1 0; gap: clamp(8px, 1.3vh, 12px); }
+  /* Solo las listas se desplazan */
+  .lista_misiones { flex: 1 1 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .tabla_envoltura { flex: 1 1 0; }
+  /* Editor: la tabla de waypoints se queda con el alto que sobra; el resto mide su contenido.
+     Si la ventana es muy baja, el editor entero se desplaza (red de seguridad) */
+  .editor_ruta { overflow-y: auto; overscroll-behavior: contain; gap: clamp(7px, 1.1vh, 10px); }
+  .editor_ruta > * { flex: none; }
+  .editor_ruta > .tabla_waypoints_envoltura { flex: 1 1 0; min-height: 92px; }
+}
+
+@media (pointer: coarse) {
+  .pestana_misiones, .boton_compacto { min-height: var(--tam_toque); }
+  .boton_quitar_waypoint { width: var(--tam_toque); height: var(--tam_toque); }
+}

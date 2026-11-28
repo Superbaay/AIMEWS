@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Mapa de prueba · SAMATI</title>
+  <link rel="icon" href="data:,">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../../styless.css?v=3">
+  <link rel="stylesheet" href="../styless.css?v=8">
+  <link rel="stylesheet" href="../../vendor/maplibre-gl@6.18.0/maplibre-gl.css">
+  <link rel="stylesheet" href="../mapa_samati.css?v=1">
+  <link rel="stylesheet" href="styless.css?v=1">
+</head>
+<!-- Página de prueba del mapa (contrato §3): datos falsos, SIN login a propósito (no carga sesion_panel.js).
+     ?dev=1 usa teselas de OSM (solo desarrollo) · ?api=http://127.0.0.1:8021 cambia la API solo aquí -->
+<body class="pagina_panel">
+
+  <header class="barra_navegacion barra_navegacion_panel">
+    <div class="barra_navegacion_interior">
+      <a href="../index.html" class="logo">
+        <span class="logo_marca"></span>
+        <span class="logo_texto">SAMATI</span>
+      </a>
+      <span class="etiqueta_mono">Página de prueba</span>
+    </div>
+  </header>
+
+  <main class="panel_contenido contenido_mapa_prueba">
+    <section class="vista_panel" aria-label="Mapa de prueba">
+      <div class="encabezado_panel revelar" style="--retraso:0ms">
+        <div class="encabezado_panel_titulos">
+          <span class="etiqueta_mono">Mapa · datos falsos</span>
+          <h1 class="titulo_panel">Mapa de prueba</h1>
+        </div>
+        <div class="encabezado_panel_meta">
+          <span class="etiqueta_pequena">Fondo</span>
+          <span class="numero_mono" id="estado_fondo" role="status" aria-live="polite">Cargando…</span>
+        </div>
+      </div>
+
+      <div class="cuadricula_mapa_prueba">
+        <article class="tarjeta_componente tarjeta_panel tarjeta_mapa_prueba revelar" style="--retraso:60ms">
+          <div class="tarjeta_componente_cabecera">
+            <span class="etiqueta_mono">Cancún · dron sim_01</span>
+            <div class="acciones_mapa_prueba">
+              <button type="button" class="boton_acceso" id="boton_pausar_dron" aria-pressed="false">Pausar dron</button>
+              <button type="button" class="boton_texto" id="boton_limpiar_rastro">Limpiar rastro</button>
+            </div>
+          </div>
+          <div class="contenedor_mapa_prueba" id="mapa_prueba"></div>
+          <p class="nota_mapa_prueba">Clic en el mapa: agrega un waypoint · arrastrar: lo mueve · clic derecho o mantener 600 ms: lo borra.</p>
+        </article>
+
+        <div class="columna_datos_prueba">
+          <article class="tarjeta_componente tarjeta_panel revelar" style="--retraso:120ms">
+            <div class="tarjeta_componente_cabecera">
+              <span class="etiqueta_mono">Waypoints</span>
+              <span class="etiqueta_pequena">Geocerca <span id="texto_geocerca">8000</span> m</span>
+            </div>
+            <div class="tabla_envoltura_prueba">
+              <table class="tabla_waypoints_prueba">
+                <thead>
+                  <tr><th scope="col">#</th><th scope="col">Latitud</th><th scope="col">Longitud</th><th scope="col">Dist. m</th></tr>
+                </thead>
+                <tbody id="tabla_waypoints_cuerpo"></tbody>
+              </table>
+            </div>
+            <p class="nota_mapa_prueba" id="resumen_waypoints" role="status" aria-live="polite"></p>
+          </article>
+
+          <article class="tarjeta_componente tarjeta_panel revelar" style="--retraso:180ms">
+            <div class="tarjeta_componente_cabecera">
+              <span class="etiqueta_mono">Zona seleccionada</span>
+            </div>
+            <p class="nota_mapa_prueba" id="detalle_zona">Haz clic en una zona (con el editor apagado).</p>
+            <label for="interruptor_editor" class="interruptor_prueba">
+              <input type="checkbox" id="interruptor_editor" checked autocomplete="off">
+              <span>Editor de waypoints activo</span>
+            </label>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="../../vendor/pmtiles@4.5.0/pmtiles.js"></script>
+  <script src="../../vendor/protomaps-basemaps@5.7.2/basemaps.js"></script>
+  <script src="../../main.js?v=7"></script>
+  <script src="../mapa_samati.js?v=2"></script>
+  <script src="main.js?v=1"></script>
+</body>
+</html>
