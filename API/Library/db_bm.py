@@ -1,14 +1,29 @@
 import logging
 import os
 from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
-from pymongo.errors import OperationFailure
+from pymongo.errors import ConnectionFailure, OperationFailure
 
 #Unica conexion a Mongo de toda la API; el resto la importa de aqui para no abrir varias.
 #Para pruebas: SAMATI_MONGO_URL (por defecto el Mongo local) y SAMATI_DB_NOMBRE (por defecto "SAMATI").
 #Sin variables queda igual que siempre: MongoClient().SAMATI
-db = MongoClient(os.environ.get("SAMATI_MONGO_URL"))[os.environ.get("SAMATI_DB_NOMBRE", "SAMATI")]
+#serverSelectionTimeoutMS: cuánto espera pymongo a que Mongo conteste antes de rendirse. El valor por
+#defecto (30 s) hacía que, con el servicio MongoDB caído, CADA petición tardara 30 s: el túnel de
+#Cloudflare y el dron cortaban antes y la API parecía colgada. Con 3 s la petición falla rápido y
+#main.py responde 503 "Base de datos no disponible". Se cambia con SAMATI_MONGO_TIMEOUT_MS.
+mongo_timeout_ms = int(os.environ.get("SAMATI_MONGO_TIMEOUT_MS", "3000"))
+db = MongoClient(os.environ.get("SAMATI_MONGO_URL"), serverSelectionTimeoutMS=mongo_timeout_ms,
+                 connectTimeoutMS=mongo_timeout_ms)[os.environ.get("SAMATI_DB_NOMBRE", "SAMATI")]
 
 log = logging.getLogger("samati.db")
+
+
+def mongo_responde() -> bool:
+    """True si Mongo contesta un ping (tarda como mucho mongo_timeout_ms)."""
+    try:
+        db.command("ping")
+        return True
+    except ConnectionFailure:
+        return False
 
 
 # ---------------------------------------------------------------------------

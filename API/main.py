@@ -1,7 +1,10 @@
 import asyncio
+import logging
+import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI,HTTPException,status,Depends
-from pymongo.errors import DuplicateKeyError
+from fastapi import FastAPI,HTTPException,status,Depends,Request,WebSocket
+from fastapi.responses import JSONResponse
+from pymongo.errors import ConnectionFailure, DuplicateKeyError
 from fastapi.security import OAuth2PasswordRequestForm
 from  fastapi.middleware.cors import CORSMiddleware
 from Library import base_model_bm
@@ -27,16 +30,79 @@ from Library.escritor_bm import escritor_global, preparar_coleccion_telemetria
 #lifespan: lo que corre una vez al arrancar la API (antes del yield) y al apagarla (después).
 #Al arrancar: índices únicos, colección de telemetría y el escritor de fondo que guarda en Mongo
 #lo que llega por los WebSockets. Al apagar: guarda lo que quedó pendiente en la cola.
+log = logging.getLogger("samati.api")
+reintento_base_s = 15
+
+
+def preparar_base():
+    db_bm.crear_indices()
+    preparar_coleccion_telemetria()
+
+
+async def preparar_base_cuando_vuelva():
+    #Si Mongo estaba apagado al arrancar, la API arranca igual (responde 503 en lo que usa la base)
+    #y aquí se reintenta hasta que vuelva, para crear los índices y la colección de telemetría.
+    while True:
+        await asyncio.sleep(reintento_base_s)
+        try:
+            await asyncio.to_thread(preparar_base)
+            log.warning("MongoDB volvió: índices y telemetría listos")
+            return
+        except ConnectionFailure:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await asyncio.to_thread(db_bm.crear_indices)
-    await asyncio.to_thread(preparar_coleccion_telemetria)
+    pendiente = None
+    try:
+        await asyncio.to_thread(preparar_base)
+    except ConnectionFailure as error:
+        #Antes esto tumbaba el arranque: sin Mongo la API ni siquiera abría el puerto 8001
+        log.error("MongoDB no responde al arrancar (%s). La API arranca y responde 503 hasta que vuelva.",
+                  type(error).__name__)
+        pendiente = asyncio.create_task(preparar_base_cuando_vuelva())
     escritor_global.iniciar()
     yield
+    if pendiente is not None:
+        pendiente.cancel()
     await escritor_global.detener()
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+#Mongo caído (servicio MongoDB detenido, disco con errores...): en lugar de un 500 con ~150 líneas de
+#traceback por petición, un 503 corto que el panel y el dron entienden como "reintenta más tarde".
+#ConnectionFailure cubre ServerSelectionTimeoutError, AutoReconnect y NetworkTimeout.
+ultimo_aviso_mongo = 0.0
+
+
+@app.exception_handler(ConnectionFailure)
+async def mongo_no_disponible(conexion: Request | WebSocket, error: ConnectionFailure):
+    global ultimo_aviso_mongo
+    if time.monotonic() - ultimo_aviso_mongo > 60:     # una línea por minuto, no una por petición
+        ultimo_aviso_mongo = time.monotonic()
+        log.error("MongoDB no disponible (%s): respondiendo 503. Revisa el servicio MongoDB.",
+                  type(error).__name__)
+    if isinstance(conexion, WebSocket):
+        #1013 = "Try Again Later" (RFC 6455): el cliente debe reconectar más tarde
+        try:
+            await conexion.close(code=1013, reason="Base de datos no disponible")
+        except RuntimeError:
+            pass
+        return None
+    return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        content={"detail": "Base de datos no disponible"},
+                        headers={"Retry-After": str(reintento_base_s)})
+
+
+#Sin token: el lanzador, el túnel o el dron pueden saber si la API y Mongo están vivos
+@app.get("/salud")
+async def salud():
+    mongo = await asyncio.to_thread(db_bm.mongo_responde)
+    return JSONResponse(status_code=200 if mongo else 503,
+                        content={"api": "ok", "mongo": "ok" if mongo else "caido"})
 app.include_router(user)
 app.include_router(machine_rt)
 app.include_router(engineer)
