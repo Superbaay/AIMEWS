@@ -226,6 +226,66 @@ static void prueba_acelerador(void)
     REVISAR_CERCA(acelerador_actualizar(0.4f, 5.0f, dt), 0.4f + ACELERADOR_TASA_POR_S * dt, TOL);
 }
 
+/* Compensación de arranque: M3 arranca a 1150 y M2 a 1350 (medido el 30-nov). Con el mismo
+ * empuje, cada motor debe llegar a SU arranque a la vez; 0 y el tope no cambian. */
+static void prueba_compensar_arranque(void)
+{
+    const uint16_t arranque[NUM_MOTORES] = { 1275, 1350, 1150, 1325 };
+    REVISAR(mezclador_fijar_arranque(arranque));
+    /* El empuje que lleva al más temprano (M3) justo a su arranque: 150/800. */
+    const float e_arranque = 150.0f / (float)(US_LINEAL_MAX - ESC_US_PARADO);
+    for (int m = 0; m < NUM_MOTORES; m++) {
+        REVISAR(empuje_a_us(NULL, m, 0.0f) == ESC_US_PARADO);            /* parado sigue parado */
+        REVISAR(empuje_a_us(NULL, m, e_arranque) == arranque[m]);        /* arrancan juntos */
+        REVISAR(empuje_a_us(NULL, m, 1.0f) == US_LINEAL_MAX);            /* tope igual */
+        uint16_t previo = ESC_US_PARADO;                                  /* creciente */
+        for (int k = 1; k <= 100; k++) {
+            uint16_t us = empuje_a_us(NULL, m, (float)k / 100.0f);
+            REVISAR(us >= previo);
+            previo = us;
+        }
+    }
+    /* El más temprano no cambia respecto al mapeo lineal. */
+    REVISAR(empuje_a_us(NULL, MOTOR_M3, 0.5f) == 1400);
+    /* Valores fuera de rango: se rechaza y queda sin compensar. */
+    const uint16_t malo[NUM_MOTORES] = { 1275, 1000, 1150, 1325 };
+    REVISAR(!mezclador_fijar_arranque(malo));
+    REVISAR(empuje_a_us(NULL, MOTOR_M2, 0.5f) == 1400);
+    REVISAR(!mezclador_fijar_arranque(NULL));
+}
+
+/* Patrón espejo: con todos los giros al revés, girar a la derecha sube M1 y M4 (ahora CCW). */
+static void prueba_espejo_guinada(void)
+{
+    salida_mezcla_t s;
+    mezclador_fijar_espejo(true);
+    mezclar(0.5f, 0.0f, 0.0f, 0.1f, 0.0f, &s);
+    REVISAR_CERCA(s.empuje[MOTOR_M1], 0.6f, TOL);
+    REVISAR_CERCA(s.empuje[MOTOR_M4], 0.6f, TOL);
+    REVISAR_CERCA(s.empuje[MOTOR_M2], 0.4f, TOL);
+    REVISAR_CERCA(s.empuje[MOTOR_M3], 0.4f, TOL);
+    mezclar(0.5f, 0.1f, 0.1f, 0.0f, 0.0f, &s);    /* alabeo y cabeceo no cambian */
+    REVISAR_CERCA(s.empuje[MOTOR_M4], 0.7f, TOL);
+    REVISAR_CERCA(s.empuje[MOTOR_M1], 0.3f, TOL);
+    mezclador_fijar_espejo(false);
+    mezclar(0.5f, 0.0f, 0.0f, 0.1f, 0.0f, &s);
+    REVISAR_CERCA(s.empuje[MOTOR_M2], 0.6f, TOL);  /* vuelve al patrón normal */
+}
+
+static void prueba_rampa(void)
+{
+    REVISAR(mezclador_rampa(1000, 1800, 7) == 1007);
+    REVISAR(mezclador_rampa(1800, 1000, 7) == 1793);
+    REVISAR(mezclador_rampa(1400, 1403, 7) == 1403);   /* pasos chicos pasan enteros */
+    REVISAR(mezclador_rampa(1400, 1395, 7) == 1395);
+    REVISAR(mezclador_rampa(1000, 1800, 0) == 1800);   /* 0 = sin límite */
+    uint16_t us = 1000;                                /* 1000 -> 1800 en ~115 pasos de 1 ms */
+    int n = 0;
+    while (us != 1800 && n < 1000) { us = mezclador_rampa(us, 1800, 7); n++; }
+    REVISAR(us == 1800);
+    REVISAR(n == 115);
+}
+
 int main(void)
 {
     CORRER(prueba_signo_alabeo);
@@ -239,5 +299,8 @@ int main(void)
     CORRER(prueba_tabla_empuje);
     CORRER(prueba_tabla_invalida);
     CORRER(prueba_acelerador);
+    CORRER(prueba_espejo_guinada);
+    CORRER(prueba_rampa);
+    CORRER(prueba_compensar_arranque);   /* al final: deja el mezclador sin compensar */
     return resultado_pruebas();
 }

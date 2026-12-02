@@ -65,10 +65,16 @@ TELEMETRIA_PROTOCOLO = json.loads("""
   "vuelo":{"estado":"DESARMADO","modo":"vuelo","motores_us":[1000,1000,1000,1000],
            "potencia":0.0,"failsafe":false,"ms_sin_control":0,"lazo_hz":1000,"saturado":false,
            "tabla_empuje":false},
-  "batery":{"voltaje":12.4,"celdas":3}
+  "batery":{"voltaje":12.4,"celdas":3},
+  "barometer":{"pressure":781.53,"temperature":24.1,"altitude":0.0},
+  "gps":{"latitude":19.4326077,"longitude":-99.133208,"altitude":2240.5,"speed":0.3,
+         "fix":true,"fix_type":3,"satellites":9,"satellites_in_view":14,"hdop":0.9},
+  "lidar_distance":{"distance":1.23,"strength":120}
  },
  "comparacion":{"kalman":{"alabeo":0.0,"cabeceo":0.0},"complementario":{"alabeo":0.0,"cabeceo":0.0}},
- "diagnostico":{"rssi":-55,"imu_errores_i2c":0,"lazo_atraso_max_us":0}}
+ "frecuencias":{"lazo_hz":1000,"barometro_hz":89.0,"gps_hz":5.0,"lidar_hz":100},
+ "diagnostico":{"rssi":-55,"imu_errores_i2c":0,"lazo_atraso_max_us":0,
+                "barometro_errores_i2c":0,"gps_frases_malas":0,"lidar_tramas_malas":0}}
 """)
 
 
@@ -137,13 +143,25 @@ def main() -> int:
     revisa("acelerometer_gyroscope" not in s.get("datos", {}) and "batery" not in s.get("datos", {}),
            "sin IMU ni batería: esos bloques no van")
     revisa(s.get("comparacion", {}).get("complementario", {}).get("alabeo", 0) is None, "NaN -> null")
+    revisa(t.get("datos", {}).get("gps", {}).get("latitude") == 19.4326077, "GPS con 7 decimales (double)")
+    sf = mensajes.get("telemetria_gps_sin_fix", {}).get("datos", {})
+    revisa(sf.get("gps", {}).get("latitude", 0) is None and sf.get("gps", {}).get("fix") is False
+           and "lidar_distance" not in sf and "barometer" not in sf,
+           "GPS sin fix -> posición null; LiDAR sin medida y barómetro sin init no van")
+    revisa("frecuencias" not in s and "gps" not in s.get("datos", {}), "sin sensores (NULL): sin sus bloques")
     revisa(mensajes.get("telemetria_estado_raro", {}).get("datos", {}).get("vuelo", {}).get("estado") == "ERROR",
            "estado fuera de rango -> ERROR")
     e = mensajes.get("estado_dron", {})
     revisa(e.get("armado") is True and e.get("estado") == "ARMADO" and e.get("modo") == "banco",
            "estado_dron armado/estado/modo")
     revisa(e.get("motivo") == 'no "nivelado" \\ x', "estado_dron motivo escapado")
-    revisa(len(e.get("acciones", [])) == 12 and "probar_motor" in e["acciones"], "estado_dron 12 acciones")
+    revisa(len(e.get("acciones", [])) == 13 and "probar_motor" in e["acciones"] and "cero_altura" in e["acciones"],
+           "estado_dron 13 acciones (con cero_altura)")
+    revisa(e.get("sensores") == ["acelerometer_gyroscope", "batery", "barometer", "gps", "lidar_distance"],
+           "estado_dron anuncia los 3 sensores")
+    e0 = mensajes.get("estado_dron_sin_sensores", {})
+    revisa(len(e0.get("acciones", [])) == 12 and e0.get("sensores") == ["acelerometer_gyroscope", "batery"],
+           "estado_dron sin sensores: 12 acciones")
     revisa(mensajes.get("estado_dron_motivo_lleno", {}).get("motivo") == "a" * 47, "motivo sin '\\0' se corta a 47")
     p = mensajes.get("pid_ok", {})
     revisa(set(p.get("pid", {})) == {"alabeo", "cabeceo", "guinada", "nivel_alabeo", "nivel_cabeceo"}
@@ -160,8 +178,12 @@ def main() -> int:
     a = mensajes.get("autoprueba", {})
     revisa(a.get("resultado", {}).get("acelerometer_gyroscope") is True and a["resultado"].get("esc_motor") is True,
            "autoprueba IMU >= 900 Hz y ESC")
+    revisa(all(a.get("resultado", {}).get(k) is True for k in ("barometer", "gps", "lidar_distance"))
+           and a.get("detalle", {}).get("gps_fix") is True, "autoprueba barómetro/GPS/LiDAR")
     revisa(mensajes.get("autoprueba_lenta", {}).get("resultado", {}).get("acelerometer_gyroscope") is False,
            "autoprueba IMU a 850 Hz falla")
+    revisa(mensajes.get("autoprueba_lenta", {}).get("resultado", {}).get("gps") is False,
+           "autoprueba sin sensores: false")
     print(f"\n{'TODO OK' if fallos == 0 else f'{fallos} FALLOS'}")
     return 1 if fallos else 0
 

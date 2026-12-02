@@ -53,6 +53,27 @@ menu "Dron SAMATI v1 mejorado"
             El IMU y el lazo de vuelo corren a 1000 Hz; esto es solo cuántas
             veces por segundo se manda el último estado al panel.
 
+    config DRON_RAMPA_MOTOR_MS
+        int "Rampa de los motores en vuelo (ms de 1000 a 2000 us; 0 = sin límite)"
+        range 0 1000
+        default 150
+        help
+            Limita cuánto puede cambiar el pulso de cada motor por ciclo del lazo (1 kHz),
+            como MOT_SLEW_UP/DN_TIME de ArduPilot. Con 150 ms el pulso cambia como mucho
+            7 us por ms: las correcciones del PID pasan casi enteras y se evitan los
+            escalones grandes que hacen perder la sincronía a los ESC con hélices de 10".
+            Solo actúa ARMADO; al desarmar o en paro los motores se cortan al instante.
+
+    config DRON_GIRO_ESPEJO
+        bool "Hélices en patrón espejo (M1/M4 CCW, M2/M3 CW)"
+        default n
+        help
+            n = Quad X de Betaflight: M1 (atrás-der) y M4 (frente-izq) giran en horario (CW),
+            M2 (frente-der) y M3 (atrás-izq) en antihorario (CCW), vistos desde arriba.
+            y = los cuatro al revés, con sus hélices acordes: se invierte el signo de la
+            guiñada. Las diagonales SIEMPRE deben girar igual entre sí; si no, se corrige
+            cambiando 2 cables de fase del motor (no por software con ESC PWM).
+
     config DRON_ESC_HZ
         int "Frecuencia de la señal a los ESC (Hz)"
         range 50 400
@@ -62,6 +83,33 @@ menu "Dron SAMATI v1 mejorado"
             lo admite (se comprueba en la Fase 2, SIN hélices), súbelo a 400:
             el ESC recibe correcciones 8 veces más seguido. El ancho del pulso
             (1000-2000 us) no cambia; solo cada cuánto se repite.
+
+    config DRON_ARRANQUE_M1_US
+        int "Pulso al que ARRANCA M1 (atrás-derecha), 0 = no compensar"
+        range 0 1700
+        default 1200
+        help
+            Medido el 30-nov-2026 con el micrófono (probar_motor de 25 en 25 us, sin hélices):
+            el menor pulso con arranque claro fue M1 1200, M2 1350, M3 1100, M4 1300.
+            Tras calibrar los ESC (30-nov, noche) M4 bajó a 1100; los demás no cambiaron. Sin tabla de empuje, el
+            mezclador remapea el pulso de cada motor para que los 4 arranquen con el mismo
+            empuje pedido. Si se calibran los ESC (calibrar_esc) hay que volver a medir o poner
+            los 4 en 0. Con tabla de empuje cargada no se usa (la tabla ya trae cada curva).
+
+    config DRON_ARRANQUE_M2_US
+        int "Pulso al que ARRANCA M2 (frente-derecha), 0 = no compensar"
+        range 0 1700
+        default 1350
+
+    config DRON_ARRANQUE_M3_US
+        int "Pulso al que ARRANCA M3 (atrás-izquierda), 0 = no compensar"
+        range 0 1700
+        default 1100
+
+    config DRON_ARRANQUE_M4_US
+        int "Pulso al que ARRANCA M4 (frente-izquierda), 0 = no compensar"
+        range 0 1700
+        default 1100
 
     config DRON_SIN_SALIDAS
         bool "Banco SIN ESC: no sacar pulsos ni LED por ningún pin"
@@ -73,6 +121,21 @@ menu "Dron SAMATI v1 mejorado"
             la prueba de signos 7.1-c, que es SIN ESC), pero el LEDC y el LED no se
             configuran: los pines quedan como entradas y no hay choque eléctrico.
             NUNCA activarlo en el dron con ESC conectados.
+
+    config DRON_BAROMETRO
+        bool "Barómetro HW-291 (MS5607) en el bus I2C del IMU (0x77)"
+        default y
+        help
+            Altura relativa a ~89 Hz (media publicada cada 100 ms). Si no está
+            conectado, el arranque lo reintenta 5 veces y sigue sin él.
+
+    config DRON_GPS
+        bool "GPS NEO-6M en UART1 (TX del GPS -> GPIO18, RX <- GPIO17)"
+        default y
+
+    config DRON_LIDAR
+        bool "LiDAR TF Mini Plus en UART2 (verde -> GPIO6, blanco <- GPIO7)"
+        default y
 
     config DRON_BATERIA_ADC
         bool "Medir el voltaje de batería (divisor en GPIO1, ver pines.h)"

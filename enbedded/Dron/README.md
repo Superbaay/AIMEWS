@@ -38,6 +38,9 @@ serigrafía de tu placa que esos pines existen (las S3 N16R8 genéricas copian e
 | ESC M4 (frente-izq, CW) | GPIO14 | No chocan con LiDAR (6/7, 4/5), GPS (17/18) ni IMU/barómetro (12/15/16) |
 | Batería (divisor) | GPIO1 (ADC1_CH0) | 100 kΩ de +BAT al pin, 22 kΩ del pin a GND, 100 nF del pin a GND |
 | LED de estado | GPIO21 | LED + 330 Ω a GND · apagado = desarmado, fijo = armado, parpadeo = failsafe/error |
+| Barómetro HW-291 SDA / SCL | GPIO12 / GPIO15 | MISMO bus que el IMU, dirección 0x77 (chip MS5607), VCC 3V3 |
+| GPS NEO-6M TX / RX | GPIO18 / GPIO17 | UART1, 115200 baud y 5 Hz; si van cruzados se detecta solo. VCC 3V3 |
+| LiDAR TF Mini Plus verde / blanco | GPIO6 / GPIO7 | UART2, 100 Hz; rojo a **5 V** (no 3V3), negro a GND |
 
 ```
         FRENTE  (flecha FRENTE de la placa = eje X del GY-521)
@@ -57,6 +60,11 @@ serigrafía de tu placa que esos pines existen (las S3 N16R8 genéricas copian e
   para alimentar la placa y **quita (o aísla) el rojo de los otros 3**: en paralelo se pelean entre sí y se
   calientan. Las 4 tierras (negro/café) sí van todas juntas al GND de la placa.
   **TODO(Baay):** confirma en tu placa a qué pin va ese 5 V (en el DevKitC-1 es el pin "5V").
+- **Sensores (28-nov):** mismo cableado que `Examples/Dron_telemetria_ws` y las mismas tareas (`main/sensores.c`,
+  `tarea_barometro.c`, `tarea_gps.c`, `tarea_lidar.c`, todas en el núcleo 0). Se apagan uno por uno en
+  `menuconfig` (`DRON_BAROMETRO`, `DRON_GPS`, `DRON_LIDAR`). Si alguno falta, el dron vuela igual: el GPS y el
+  LiDAR reintentan solos (se pueden conectar en caliente) y el panel pinta "—". El lazo de vuelo todavía NO los usa
+  (no hay modo de altura fija ni de posición): por ahora solo van a la telemetría y a la autoprueba.
 - **No conectes el USB y el BEC a la vez** si tu placa no tiene diodo entre VBUS y 5V (dos fuentes de 5 V
   en paralelo). Para las pruebas con USB (7.1) deja el BEC desconectado.
 

@@ -168,6 +168,15 @@ static void sincronizar_armado(bool forzar)
     v.cambios++;
 }
 
+/* Rampa de motores (Kconfig DRON_RAMPA_MOTOR_MS): paso máximo por ciclo de 1 ms para cubrir
+ * 1000 us (de 1000 a 2000) en ese tiempo. 0 = sin límite. */
+#if CONFIG_DRON_RAMPA_MOTOR_MS > 0
+#define RAMPA_PASO_US ((uint16_t)((1000 + CONFIG_DRON_RAMPA_MOTOR_MS - 1) / CONFIG_DRON_RAMPA_MOTOR_MS))
+#else
+#define RAMPA_PASO_US ((uint16_t)0)
+#endif
+static uint16_t rampa_us[NUM_MOTORES] = { ESC_US_PARADO, ESC_US_PARADO, ESC_US_PARADO, ESC_US_PARADO };
+
 /* ------------------------------------------------------------------- banco */
 
 static bool banco_activo(void)
@@ -458,12 +467,17 @@ static void paso_de_vuelo(int64_t ahora_us)
          *    ESC no tenga que arrancar desde cero en el aire). */
         salida_mezcla_t sal;
         mezclador_mezclar(&mezcla, &v.tabla, RALENTI_ARMADO, &sal);
-        memcpy(v.motores_us, sal.us, sizeof(v.motores_us));
+        /* Rampa por motor (Kconfig DRON_RAMPA_MOTOR_MS): sin escalones grandes de pulso. */
+        for (int i = 0; i < NUM_MOTORES; i++) {
+            rampa_us[i] = mezclador_rampa(rampa_us[i], sal.us[i], RAMPA_PASO_US);
+            v.motores_us[i] = rampa_us[i];
+        }
         v.saturado = sal.saturado;
         /* 8) */
         esc_escribir(v.motores_us);
     } else {
         v.saturado = false;
+        for (int i = 0; i < NUM_MOTORES; i++) rampa_us[i] = ESC_US_PARADO;   /* al armar parte de 1000 */
         uint16_t us[NUM_MOTORES];
         if (v.arm.estado != VUELO_ERROR && salida_banco(us, ahora_us)) {
             memcpy(v.motores_us, us, sizeof(v.motores_us));
@@ -646,6 +660,24 @@ void tarea_vuelo(void *arg)
     estimador_iniciar(&v.est, &cfg->kalman);
     controlador_iniciar(&v.ctl, cfg->pid);
     aplicar_tabla(&cfg->tabla);
+    {
+        const uint16_t arranque[NUM_MOTORES] = { CONFIG_DRON_ARRANQUE_M1_US, CONFIG_DRON_ARRANQUE_M2_US,
+                                                 CONFIG_DRON_ARRANQUE_M3_US, CONFIG_DRON_ARRANQUE_M4_US };
+#ifdef CONFIG_DRON_GIRO_ESPEJO
+        mezclador_fijar_espejo(true);
+        ESP_LOGI(TAG, "hélices en patrón ESPEJO (M1/M4 CCW, M2/M3 CW): guiñada invertida");
+#else
+        mezclador_fijar_espejo(false);
+#endif
+        ESP_LOGI(TAG, "rampa de motores: %d ms de 1000 a 2000 us (%u us por ciclo)", CONFIG_DRON_RAMPA_MOTOR_MS,
+                 (unsigned)RAMPA_PASO_US);
+        if (mezclador_fijar_arranque(arranque)) {
+            ESP_LOGI(TAG, "arranque compensado (sin tabla): M1 %u, M2 %u, M3 %u, M4 %u us", arranque[0],
+                     arranque[1], arranque[2], arranque[3]);
+        } else {
+            ESP_LOGI(TAG, "arranque de motores sin compensar");
+        }
+    }
 
     ESP_LOGI(TAG, "tarea de vuelo en el núcleo %d (prioridad %d)", xPortGetCoreID(),
              (int)uxTaskPriorityGet(NULL));

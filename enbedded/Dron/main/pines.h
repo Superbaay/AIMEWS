@@ -23,6 +23,20 @@
 #define PIN_IMU_INT     16      /* opcional: sin él se lee el FIFO cada 2 ms */
 #define IMU_DIRECCION   0x68    /* AD0 a GND */
 
+/* ---- Barómetro HW-291 (MS5607): MISMO bus I2C que el IMU, dirección 0x77 ---- */
+
+/* ---- GPS NEO-6M en UART1 (cableado de Dron_telemetria_ws, verificado a 5 Hz) ----
+ * TX del GPS -> GPIO18, RX del GPS <- GPIO17. Si van cruzados, tarea_gps.c lo
+ * detecta escuchando pasivamente qué pin tiene actividad. VCC 3V3. */
+#define PIN_GPS_A       18
+#define PIN_GPS_B       17
+
+/* ---- LiDAR TF Mini Plus en UART2 (cableado de Dron_telemetria_ws) ----
+ * Verde (TX del sensor) -> GPIO6, blanco (RX del sensor) <- GPIO7. Rojo a 5 V (¡no 3V3!).
+ * Cruzados se detecta solo (auto_swap del driver). */
+#define PIN_LIDAR_RX    6
+#define PIN_LIDAR_TX    7
+
 /* ---- Señal de los ESC (LEDC, 4 canales, mismo temporizador) ----
  * GPIO10, 11, 13 y 14: GPIO generales, sin función de arranque, ni USB, ni
  * flash/PSRAM, ni JTAG, ni consola. Están en el mismo lado del conector (en el

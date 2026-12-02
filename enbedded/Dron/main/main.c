@@ -11,6 +11,12 @@
  *      lazo de vuelo        1000 Hz (INT + FIFO)    tarea_vuelo.c   / núcleo 1
  *      WiFi + API + OTA     telemetría a 10 Hz      enlace_api.c    / núcleo 0
  *      batería + LED + log  10 Hz / 1 Hz            app_main (este) / núcleo 0
+ *      barómetro            ~89 Hz, OSR 4096        tarea_barometro.c / núcleo 0
+ *      GPS NEO-6M           5 Hz, 115200 baud       tarea_gps.c     / núcleo 0
+ *      LiDAR TF Mini Plus   100 Hz, mediana de 5    tarea_lidar.c   / núcleo 0
+ *
+ *  Cableado de los sensores = el de Examples/Dron_telemetria_ws (pines.h): barómetro
+ *  en el bus I2C del IMU (12/15, 0x77), GPS 18/17 (UART1), LiDAR 6/7 (UART2, 5 V).
  *
  *  ORDEN DE ARRANQUE (cada paso tiene su porqué):
  *   1. esc_iniciar PRIMERO: desde el reset los pines de los ESC flotan (la
@@ -22,8 +28,11 @@
  *      argumento (así el núcleo 1 nunca toca la NVS).
  *   5. vuelo_estado_iniciar: la cola y el spinlock deben existir antes de que el
  *      enlace o la tarea de vuelo los usen.
- *   6. Bus I2C creado desde una tarea del núcleo 1 (ver crear_bus_i2c) + IMU.
- *   7. tarea_vuelo en el núcleo 1 (aunque la IMU falle: así publica ERROR).
+ *   6. Bus I2C creado desde una tarea del núcleo 1 (ver crear_bus_i2c), luego el
+ *      barómetro (su init libera el bus si quedó trabado tras flashear, ANTES de
+ *      que el IMU empiece a leer a 1 kHz) y luego el IMU.
+ *   7. tarea_vuelo en el núcleo 1 (aunque la IMU falle: así publica ERROR), y las
+ *      tareas del GPS y el LiDAR (se inician solas y reintentan si no están).
  *   8. bateria_iniciar, 9. enlace_api_iniciar (WiFi: lo más lento, al final).
  *
  *  Compilar y flashear: ver README.md. SIN HÉLICES en todas las pruebas de banco.
@@ -45,6 +54,7 @@
 #include "mpu6x00.h"
 #include "ota_dron.h"
 #include "pines.h"
+#include "sensores.h"
 #include "tarea_vuelo.h"
 #include "vuelo_estado.h"
 
@@ -164,6 +174,28 @@ static void imprimir_estado(const telemetria_vuelo_t *t)
            (double)t->acelerador, t->motores_us[0], t->motores_us[1], t->motores_us[2],
            t->motores_us[3], t->saturado ? " SAT" : "", (unsigned long)t->ms_sin_control, bat,
            enlace_api_conectado() ? "conectada" : "desconectada", t->motivo);
+
+    estado_sensores_t e;
+    sensores_leer(&e);
+    char baro[48] = "apagado", gps[48] = "apagado", lidar[48] = "apagado";
+    if (e.con_baro) {
+        if (e.baro.listo) snprintf(baro, sizeof(baro), "%4.1f Hz %7.2f hPa %+6.2f m", (double)e.baro.hz,
+                                   (double)e.baro.presion_hpa, (double)e.baro.altura_m);
+        else snprintf(baro, sizeof(baro), "sin sensor");
+    }
+    if (e.con_gps) {
+        if (e.gps.listo) snprintf(gps, sizeof(gps), "%3.1f Hz %s %u sat", (double)e.gps.hz,
+                                  e.gps.fix ? "fix" : "sin fix", e.gps.satelites_usados);
+        else snprintf(gps, sizeof(gps), "sin GPS");
+    }
+    if (e.con_lidar) {
+        if (!e.lidar.listo) snprintf(lidar, sizeof(lidar), "sin sensor");
+        else if (!e.lidar.valido) snprintf(lidar, sizeof(lidar), "%3.0f Hz sin medida (señal %u)",
+                                           (double)e.lidar.hz, e.lidar.fuerza);
+        else snprintf(lidar, sizeof(lidar), "%3.0f Hz %5.2f m (señal %u)", (double)e.lidar.hz,
+                      (double)e.lidar.distancia_m, e.lidar.fuerza);
+    }
+    printf("          sensores | BARO %s | GPS %s | LIDAR %s\n", baro, gps, lidar);
 }
 
 /* ----------------------------------------------------------------- main */
@@ -210,12 +242,14 @@ void app_main(void)
 
     /* 6) Bus I2C (interrupción en el núcleo 1) + IMU. */
     i2c_master_bus_handle_t bus = crear_bus_i2c();
+    sensores_iniciar_i2c(bus);
     config_vuelo.imu = iniciar_imu(bus);
 
     /* 7) Lazo de vuelo. Se crea aunque falte la IMU: entra en ERROR, mantiene los
      *    motores a 1000 us y el panel ve por qué. */
     xTaskCreatePinnedToCore(tarea_vuelo, "vuelo", PILA_TAREA_VUELO, &config_vuelo, PRIORIDAD_VUELO,
                             NULL, NUCLEO_VUELO);
+    sensores_iniciar_uart();
 
     /* 8) Batería (si falla, se sigue sin medida: no bloquea el armado). */
     err = bateria_iniciar();

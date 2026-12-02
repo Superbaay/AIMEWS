@@ -23,6 +23,7 @@ ella con un firmware que ya tenga OTA (0.3.0 o posterior), y /ota abierto en el 
 Cloudflare (el dron descarga por https://api.superbaay.dev). Solo usa la biblioteca estándar.
 """
 import argparse
+import re
 import glob
 import json
 import os
@@ -174,7 +175,9 @@ def main():
 
     if not opciones.sin_compilar:
         compilar(proyecto)
-    binario = proyecto / "build" / f"{proyecto.name}.bin"
+    # El .bin se llama como project(...) del CMakeLists (Dron -> Dron_v1m.bin), no como la carpeta
+    nombre = re.search(r"^\s*project\(\s*([\w.-]+)", (proyecto / "CMakeLists.txt").read_text(encoding="utf-8"), re.M)
+    binario = proyecto / "build" / f"{nombre.group(1) if nombre else proyecto.name}.bin"
     if not binario.is_file():
         salir(f"no existe {binario}")
 

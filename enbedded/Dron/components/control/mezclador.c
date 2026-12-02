@@ -19,6 +19,21 @@ static const float COEF_MEZCLA[NUM_MOTORES][3] = {
     [MOTOR_M4] = { +1.0f, +1.0f, -1.0f },   /* frente-izquierda, CW */
 };
 
+/* Patrón espejo (mezclador_fijar_espejo): invierte la columna de guiñada. */
+static float signo_guinada = 1.0f;
+
+void mezclador_fijar_espejo(bool espejo)
+{
+    signo_guinada = espejo ? -1.0f : 1.0f;
+}
+
+uint16_t mezclador_rampa(uint16_t actual, uint16_t pedido, uint16_t paso_max_us)
+{
+    if (paso_max_us == 0u) return pedido;
+    if (pedido > actual) return (uint16_t)((pedido - actual > paso_max_us) ? actual + paso_max_us : pedido);
+    return (uint16_t)((actual - pedido > paso_max_us) ? actual - paso_max_us : pedido);
+}
+
 /* Puntos de la tabla de empuje (us) y el punto "parado" que se añade delante:
  * a 1000 us el motor no gira -> 0 g. */
 static const uint16_t US_TABLA[EMPUJE_PUNTOS] = EMPUJE_US_TABLA;
@@ -28,6 +43,38 @@ static float acotar(float x, float min, float max)
     if (!(x >= min)) return min;   /* también atrapa NaN: se va al mínimo (lo seguro) */
     if (x > max) return max;
     return x;
+}
+
+/* Compensación de arranque (ver mezclador_fijar_arranque). compensar_arranque == false: identidad. */
+static bool compensar_arranque = false;
+static float arranque_ref = 0.0f;               /* el arranque más temprano de los 4 */
+static float arranque_motor[NUM_MOTORES];
+
+bool mezclador_fijar_arranque(const uint16_t arranque_us[NUM_MOTORES])
+{
+    compensar_arranque = false;
+    if (arranque_us == NULL) return false;
+    float menor = (float)US_LINEAL_MAX;
+    for (int m = 0; m < NUM_MOTORES; m++) {
+        if (arranque_us[m] <= ESC_US_PARADO || arranque_us[m] >= US_LINEAL_MAX) return false;
+        if (arranque_us[m] < menor) menor = (float)arranque_us[m];
+    }
+    for (int m = 0; m < NUM_MOTORES; m++) arranque_motor[m] = (float)arranque_us[m];
+    arranque_ref = menor;
+    compensar_arranque = true;
+    return true;
+}
+
+/* Pulso lineal -> pulso de ESE motor. Por tramos y creciente: debajo del arranque más temprano
+ * nadie gira y los demás suben en proporción; desde ahí, cada uno parte de SU arranque. */
+static float remapear_arranque(int motor, float us)
+{
+    if (!compensar_arranque || us <= (float)ESC_US_PARADO) return us;
+    const float parado = (float)ESC_US_PARADO, tope = (float)US_LINEAL_MAX;
+    const float a = arranque_motor[motor];
+    if (us <= arranque_ref) return parado + (us - parado) * (a - parado) / (arranque_ref - parado);
+    if (us >= tope) return us;
+    return a + (us - arranque_ref) * (tope - a) / (tope - arranque_ref);
 }
 
 static uint16_t redondear_us(float us)
@@ -105,8 +152,11 @@ uint16_t empuje_a_us(const tabla_empuje_t *tabla, int motor, float empuje)
         return redondear_us(gramos_a_us(tabla->gramos[motor], gramos));
     }
     /* Sin tabla medida: mapeo lineal hasta US_LINEAL_MAX (no hasta 2000) para
-     * dejar margen mientras no se conoce la curva real. */
-    return redondear_us((float)ESC_US_PARADO + empuje * (float)(US_LINEAL_MAX - ESC_US_PARADO));
+     * dejar margen mientras no se conoce la curva real; con el arranque de cada
+     * motor compensado si se fijó (mezclador_fijar_arranque). */
+    float us = (float)ESC_US_PARADO + empuje * (float)(US_LINEAL_MAX - ESC_US_PARADO);
+    if (motor >= 0 && motor < NUM_MOTORES) us = remapear_arranque(motor, us);
+    return redondear_us(us);
 }
 
 /* ---------------------------------------------------------------------------
@@ -144,7 +194,7 @@ void mezclador_mezclar(const entrada_mezcla_t *entrada, const tabla_empuje_t *ta
     float corr[NUM_MOTORES];
     float corr_max = -2.0f, corr_min = 2.0f;
     for (int m = 0; m < NUM_MOTORES; m++) {
-        corr[m] = COEF_MEZCLA[m][0] * u[0] + COEF_MEZCLA[m][1] * u[1] + COEF_MEZCLA[m][2] * u[2];
+        corr[m] = COEF_MEZCLA[m][0] * u[0] + COEF_MEZCLA[m][1] * u[1] + signo_guinada * COEF_MEZCLA[m][2] * u[2];
         if (corr[m] > corr_max) corr_max = corr[m];
         if (corr[m] < corr_min) corr_min = corr[m];
     }

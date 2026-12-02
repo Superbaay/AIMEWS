@@ -306,11 +306,26 @@ static telemetria_vuelo_t telemetria_ejemplo(void)
     return t;
 }
 
+/* Los tres sensores con datos; el GPS con fix (peor caso de longitud). */
+static estado_sensores_t sensores_ejemplo(void)
+{
+    estado_sensores_t e = {.con_baro = true, .con_gps = true, .con_lidar = true};
+    e.baro = (estado_barometro_t){.listo = true, .presion_hpa = 781.53f, .temp_c = 24.1f, .altura_m = -0.12f,
+                                  .hz = 89.3f, .errores_i2c = 4294967295u};
+    e.gps = (estado_gps_t){.listo = true, .fix = true, .tipo_fix = 3, .latitud = 19.4326077, .longitud = -99.1332080,
+                           .altitud_m = 2240.5f, .velocidad_ms = 0.31f, .hdop = 0.9f, .satelites_usados = 9,
+                           .satelites_vista = 14, .hz = 5.0f, .frases_malas = 4294967295u};
+    e.lidar = (estado_lidar_t){.listo = true, .valido = true, .distancia_m = 1.23f, .fuerza = 65535, .hz = 100.0f,
+                               .tramas_malas = 4294967295u};
+    return e;
+}
+
 static void prueba_mensajes(void)
 {
     char m[TAM_TELEMETRIA];
     telemetria_vuelo_t t = telemetria_ejemplo();
-    int n = armar_telemetria(m, sizeof(m), &t, -55, true);
+    const estado_sensores_t sens = sensores_ejemplo();
+    int n = armar_telemetria(m, sizeof(m), &t, &sens, -55, true);
     imprimir_json("telemetria", m, n);
     REVISA(n > 0 && n < TAM_TELEMETRIA);
     // Peor caso de longitud: números enormes y negativos en todo.
@@ -320,7 +335,13 @@ static void prueba_mensajes(void)
     g.acelerador = -1e30f;
     g.lazo_hz = -1e30f;
     g.v_bateria = 1e30f;
-    n = armar_telemetria(m, sizeof(m), &g, -32768, true);
+    estado_sensores_t gs = sens;
+    gs.baro.presion_hpa = gs.baro.temp_c = gs.baro.altura_m = gs.baro.hz = -1e30f;
+    gs.gps.latitud = gs.gps.longitud = -179.9999999;
+    gs.gps.altitud_m = gs.gps.velocidad_ms = gs.gps.hdop = gs.gps.hz = -1e30f;
+    gs.gps.tipo_fix = gs.gps.satelites_usados = gs.gps.satelites_vista = 255;
+    gs.lidar.distancia_m = gs.lidar.hz = -1e30f;
+    n = armar_telemetria(m, sizeof(m), &g, &gs, -32768, true);
     printf("INFO telemetria peor caso: %d B (tope %d)\n", n, TAM_TELEMETRIA);
     imprimir_json("telemetria_grande", m, n);
     REVISA(n > 0);
@@ -329,29 +350,39 @@ static void prueba_mensajes(void)
     s.imu_lista = false;
     s.v_bateria = -1.0f;
     s.complementario.alabeo = NAN;
-    imprimir_json("telemetria_sin_imu", m, armar_telemetria(m, sizeof(m), &s, -70, true));
+    imprimir_json("telemetria_sin_imu", m, armar_telemetria(m, sizeof(m), &s, NULL, -70, true));
+    // GPS sin fix: posición en null (nunca 0,0); LiDAR sin medida válida: no va.
+    estado_sensores_t sf = sens;
+    sf.gps.fix = false;
+    sf.lidar.valido = false;
+    sf.baro.listo = false;
+    imprimir_json("telemetria_gps_sin_fix", m, armar_telemetria(m, sizeof(m), &t, &sf, -60, true));
     // Estado fuera de rango: no se sale del arreglo de nombres.
     s.estado = (estado_vuelo_t)42;
-    imprimir_json("telemetria_estado_raro", m, armar_telemetria(m, sizeof(m), &s, 0, false));
+    imprimir_json("telemetria_estado_raro", m, armar_telemetria(m, sizeof(m), &s, NULL, 0, false));
     // Búfer chico: -1, nunca escribe fuera.
     char chico[64];
     memset(chico, 'Z', sizeof(chico));
-    REVISA(armar_telemetria(chico, 40, &t, -55, true) == -1);
+    REVISA(armar_telemetria(chico, 40, &t, &sens, -55, true) == -1);
     REVISA(chico[40] == 'Z' && chico[63] == 'Z');
 
-    imprimir_json("estado_dron", m, armar_estado_dron(m, sizeof(m), &t, "0.1.0", "v1m_01", true));
+    imprimir_json("estado_dron", m, armar_estado_dron(m, sizeof(m), &t, &sens, "0.1.0", "v1m_01", true));
+    imprimir_json("estado_dron_sin_sensores", m, armar_estado_dron(m, sizeof(m), &t, NULL, "0.1.0", "v1m_01", true));
     // motivo sin '\0' (48 caracteres llenos): se corta, no se lee de más.
     telemetria_vuelo_t lleno = t;
     memset(lleno.motivo, 'a', sizeof(lleno.motivo));
-    imprimir_json("estado_dron_motivo_lleno", m, armar_estado_dron(m, 640, &lleno, "0.1.0", "v1m_01", false));
-    n = armar_estado_dron(m, 640, &lleno, "0.1.0", "v1m_01", true);
+    imprimir_json("estado_dron_motivo_lleno", m, armar_estado_dron(m, 640, &lleno, &sens, "0.1.0", "v1m_01", false));
+    n = armar_estado_dron(m, 640, &lleno, &sens, "0.1.0", "v1m_01", true);
     printf("INFO estado_dron: %d B (búfer 640)\n", n);
     REVISA(n > 0);
 
-    imprimir_json("autoprueba", m, armar_autoprueba(m, 768, &t, true));
+    imprimir_json("autoprueba", m, armar_autoprueba(m, 768, &t, true, &sens));
+    n = armar_autoprueba(m, 768, &g, true, &gs);
+    printf("INFO autoprueba peor caso: %d B (búfer 768)\n", n);
+    REVISA(n > 0);
     telemetria_vuelo_t lento = t;
     lento.lazo_hz = 850.0f;
-    imprimir_json("autoprueba_lenta", m, armar_autoprueba(m, 768, &lento, false));
+    imprimir_json("autoprueba_lenta", m, armar_autoprueba(m, 768, &lento, false, NULL));
 }
 
 int main(void)

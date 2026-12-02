@@ -29,6 +29,7 @@
 #include "contratos.h"
 #include "mezclador.h"
 #include "pid.h"
+#include "sensores.h"
 #include "vuelo_estado.h"
 
 /* ===========================================================================
@@ -36,7 +37,7 @@
  * ======================================================================== */
 
 #define TAM_MENSAJE_MAX     1024    /* PROTOCOLO.md §5: mensajes entrantes de hasta 1024 B */
-#define TAM_TELEMETRIA      1536    /* PROTOCOLO.md §2.2 */
+#define TAM_TELEMETRIA      2048    /* PROTOCOLO.md §2.2: ~1.1 KB real con GPS+baro+LiDAR; 2 KB cubre el peor caso */
 #define EMPUJE_GRAMOS_MAX   5000.0f /* mismo tope que valida la API (PROTOCOLO.md §4) */
 #define JSON_PROFUNDIDAD    8       /* anidación máxima aceptada (los mensajes reales usan 3) */
 
@@ -546,6 +547,16 @@ static void sj_numero(salida_json_t *s, float x, int decimales)
 
 static void sj_bool(salida_json_t *s, bool b) { sj_printf(s, "%s", b ? "true" : "false"); }
 
+/* Latitud/longitud: double. En float (7 cifras) -99.1234567 se redondea a ~1 m. */
+static void sj_doble(salida_json_t *s, double x, int decimales)
+{
+    if (isfinite(x)) {
+        sj_printf(s, "%.*f", decimales, x);
+    } else {
+        sj_printf(s, "null");
+    }
+}
+
 /* Texto entre comillas con los caracteres que JSON obliga a escapar. */
 static void sj_texto(salida_json_t *s, const char *t)
 {
@@ -580,7 +591,55 @@ static bool armado_segun_estado(estado_vuelo_t e) { return e == VUELO_ARMADO || 
 /* PROTOCOLO.md §2.2. con_bateria = Kconfig DRON_BATERIA_ADC (el bloque "batery"
  * solo va si hay medida). El bloque acelerometer_gyroscope solo va con la IMU lista:
  * como en el ejemplo, el panel pinta "—" en vez de un 0 falso. */
-static int armar_telemetria(char *m, size_t tam, const telemetria_vuelo_t *t, int rssi, bool con_bateria)
+/* Bloques de barómetro, GPS y LiDAR dentro de "datos", con la forma del BaseModel
+ * sensor_data de la API (los mismos que manda Examples/Dron_telemetria_ws). Solo
+ * van los que tienen datos: el panel pinta "—" en los que faltan. */
+static void sj_sensores_datos(salida_json_t *s, const estado_sensores_t *e)
+{
+    if (e->con_baro && e->baro.listo) {
+        sj_printf(s, ",\"barometer\":{\"pressure\":");
+        sj_numero(s, e->baro.presion_hpa, 2);
+        sj_printf(s, ",\"temperature\":");
+        sj_numero(s, e->baro.temp_c, 2);
+        sj_printf(s, ",\"altitude\":");
+        sj_numero(s, e->baro.altura_m, 2);
+        sj_printf(s, "}");
+    }
+    // El bloque gps va siempre que el GPS responda: satélites y HDOP sirven justo
+    // cuando aún NO hay fix. Sin fix la posición va en null, nunca 0,0 (es un punto
+    // real del mar frente a África).
+    if (e->con_gps && e->gps.listo) {
+        sj_printf(s, ",\"gps\":{\"latitude\":");
+        if (e->gps.fix) {
+            sj_doble(s, e->gps.latitud, 7);
+            sj_printf(s, ",\"longitude\":");
+            sj_doble(s, e->gps.longitud, 7);
+            sj_printf(s, ",\"altitude\":");
+            sj_numero(s, e->gps.altitud_m, 1);
+            sj_printf(s, ",\"speed\":");
+            sj_numero(s, e->gps.velocidad_ms, 2);
+        } else {
+            sj_printf(s, "null,\"longitude\":null,\"altitude\":null,\"speed\":null");
+        }
+        sj_printf(s, ",\"fix\":");
+        sj_bool(s, e->gps.fix);
+        sj_printf(s, ",\"fix_type\":%u,\"satellites\":%u,\"satellites_in_view\":%u,\"hdop\":",
+                  (unsigned)e->gps.tipo_fix, (unsigned)e->gps.satelites_usados, (unsigned)e->gps.satelites_vista);
+        sj_numero(s, e->gps.hdop, 1);
+        sj_printf(s, "}");
+    }
+    // Sin medida válida no se manda distancia (mejor "—" que un 0 falso).
+    if (e->con_lidar && e->lidar.listo && e->lidar.valido) {
+        sj_printf(s, ",\"lidar_distance\":{\"distance\":");
+        sj_numero(s, e->lidar.distancia_m, 2);
+        sj_printf(s, ",\"strength\":%u}", (unsigned)e->lidar.fuerza);
+    }
+}
+
+/* PROTOCOLO.md §2.2. sens puede ser NULL (firmware sin esos sensores: no van sus
+ * bloques ni "frecuencias"). */
+static int armar_telemetria(char *m, size_t tam, const telemetria_vuelo_t *t, const estado_sensores_t *sens,
+                            int rssi, bool con_bateria)
 {
     salida_json_t s = sj_iniciar(m, tam);
     sj_printf(&s, "{\"tipo\":\"telemetria\",\"datos\":{");
@@ -620,6 +679,7 @@ static int armar_telemetria(char *m, size_t tam, const telemetria_vuelo_t *t, in
         sj_numero(&s, t->v_bateria, 2);
         sj_printf(&s, ",\"celdas\":%d}", BATERIA_CELDAS);
     }
+    if (sens) sj_sensores_datos(&s, sens);
     sj_printf(&s, "},\"comparacion\":{\"kalman\":{\"alabeo\":");
     sj_numero(&s, t->kalman.alabeo, 2);
     sj_printf(&s, ",\"cabeceo\":");
@@ -628,25 +688,46 @@ static int armar_telemetria(char *m, size_t tam, const telemetria_vuelo_t *t, in
     sj_numero(&s, t->complementario.alabeo, 2);
     sj_printf(&s, ",\"cabeceo\":");
     sj_numero(&s, t->complementario.cabeceo, 2);
-    sj_printf(&s, "}},\"diagnostico\":{\"rssi\":%d,\"imu_errores_i2c\":%lu,\"lazo_atraso_max_us\":%lu}}", rssi,
+    sj_printf(&s, "}}");
+    if (sens) {
+        // Extras que el panel no muestra hoy, útiles para diagnosticar (como el ejemplo).
+        sj_printf(&s, ",\"frecuencias\":{\"lazo_hz\":");
+        sj_numero(&s, t->lazo_hz, 0);
+        sj_printf(&s, ",\"barometro_hz\":");
+        sj_numero(&s, sens->baro.hz, 1);
+        sj_printf(&s, ",\"gps_hz\":");
+        sj_numero(&s, sens->gps.hz, 1);
+        sj_printf(&s, ",\"lidar_hz\":");
+        sj_numero(&s, sens->lidar.hz, 0);
+        sj_printf(&s, "}");
+    }
+    sj_printf(&s, ",\"diagnostico\":{\"rssi\":%d,\"imu_errores_i2c\":%lu,\"lazo_atraso_max_us\":%lu", rssi,
               (unsigned long)t->imu_errores_i2c, (unsigned long)t->lazo_atraso_max_us);
+    if (sens) {
+        sj_printf(&s, ",\"barometro_errores_i2c\":%lu,\"gps_frases_malas\":%lu,\"lidar_tramas_malas\":%lu",
+                  (unsigned long)sens->baro.errores_i2c, (unsigned long)sens->gps.frases_malas,
+                  (unsigned long)sens->lidar.tramas_malas);
+    }
+    sj_printf(&s, "}}");
     return sj_fin(&s);
 }
 
 /* PROTOCOLO.md §2.1. "acciones" = lo que entiende este firmware: la API solo le
  * reenvía eso y el panel solo muestra esos botones. */
-static int armar_estado_dron(char *m, size_t tam, const telemetria_vuelo_t *t, const char *version,
-                             const char *maquina, bool con_bateria)
+static int armar_estado_dron(char *m, size_t tam, const telemetria_vuelo_t *t, const estado_sensores_t *sens,
+                             const char *version, const char *maquina, bool con_bateria)
 {
     salida_json_t s = sj_iniciar(m, tam);
     sj_printf(&s, "{\"tipo\":\"estado_dron\",\"version\":");
     sj_texto(&s, version);
     sj_printf(&s, ",\"maquina\":");
     sj_texto(&s, maquina);
-    sj_printf(&s, ",\"sensores\":[\"acelerometer_gyroscope\"%s],", con_bateria ? ",\"batery\"" : "");
+    const bool baro = sens && sens->con_baro, gps = sens && sens->con_gps, lidar = sens && sens->con_lidar;
+    sj_printf(&s, ",\"sensores\":[\"acelerometer_gyroscope\"%s%s%s%s],", con_bateria ? ",\"batery\"" : "",
+              baro ? ",\"barometer\"" : "", gps ? ",\"gps\"" : "", lidar ? ",\"lidar_distance\"" : "");
     sj_printf(&s, "\"acciones\":[\"armar\",\"desarmar\",\"paro_emergencia\",\"modo\",\"pid\",\"pid_leer\","
                   "\"iniciar_autoprueba\",\"probar_motor\",\"calibrar_esc\",\"empuje_guardar\",\"empuje_leer\","
-                  "\"ota\"],\"armado\":");
+                  "\"ota\"%s],\"armado\":", baro ? ",\"cero_altura\"" : "");
     sj_bool(&s, armado_segun_estado(t->estado));
     sj_printf(&s, ",\"estado\":");
     sj_texto(&s, nombre_estado(t->estado));
@@ -726,15 +807,27 @@ static int armar_empuje(char *m, size_t tam, const tabla_empuje_t *t, bool guard
 /* PROTOCOLO.md §2.5: cada campo bool de auto_test_machine (base_model_bm.py).
  * acelerometer_gyroscope = IMU lista y lazo >= 900 Hz (tolera el 10 % de pasos
  * perdidos por un hueco de WiFi/TLS, como el ejemplo). esc_motor = ESC iniciados.
- * Lo que este dron no lleva (barómetro, GPS, LiDAR, cámara, servos) sale false. */
-static int armar_autoprueba(char *m, size_t tam, const telemetria_vuelo_t *t, bool esc_ok)
+ * Barómetro, GPS y LiDAR: los criterios del ejemplo (un sensor pasa si está iniciado
+ * Y trabaja a su ritmo; el fix del GPS y la medida válida del LiDAR dependen del cielo
+ * y de a qué apunta: van en "detalle"). Lo que no lleva (cámara, servos) sale false. */
+static int armar_autoprueba(char *m, size_t tam, const telemetria_vuelo_t *t, bool esc_ok,
+                            const estado_sensores_t *sens)
 {
     const bool imu_ok = t->imu_lista && t->lazo_hz >= 900.0f;
+    const bool baro_ok = sens && sens->con_baro && sens->baro.listo && sens->baro.hz > 50.0f
+                         && sens->baro.presion_hpa > 300.0f && sens->baro.presion_hpa < 1100.0f;
+    const bool gps_ok = sens && sens->con_gps && sens->gps.listo && sens->gps.hz > 0.5f;   // 1 Hz en solo lectura
+    const bool lidar_ok = sens && sens->con_lidar && sens->lidar.listo && sens->lidar.hz > 80.0f;
     salida_json_t s = sj_iniciar(m, tam);
     sj_printf(&s, "{\"tipo\":\"autoprueba\",\"resultado\":{\"microcontroller\":true,\"acelerometer_gyroscope\":");
     sj_bool(&s, imu_ok);
-    sj_printf(&s, ",\"magnetometer\":false,\"barometer\":false,\"gps\":false,\"lidar_distance\":false,"
-                  "\"servo_motor\":false,\"camera\":false,\"esc_motor\":");
+    sj_printf(&s, ",\"magnetometer\":false,\"barometer\":");
+    sj_bool(&s, baro_ok);
+    sj_printf(&s, ",\"gps\":");
+    sj_bool(&s, gps_ok);
+    sj_printf(&s, ",\"lidar_distance\":");
+    sj_bool(&s, lidar_ok);
+    sj_printf(&s, ",\"servo_motor\":false,\"camera\":false,\"esc_motor\":");
     sj_bool(&s, esc_ok);
     sj_printf(&s, "},\"detalle\":{\"lazo_hz\":");
     sj_numero(&s, t->lazo_hz, 0);
@@ -743,6 +836,18 @@ static int armar_autoprueba(char *m, size_t tam, const telemetria_vuelo_t *t, bo
     sj_texto(&s, nombre_estado(t->estado));
     sj_printf(&s, ",\"tabla_empuje\":");
     sj_bool(&s, t->tabla_empuje_valida);
+    if (sens) {
+        sj_printf(&s, ",\"barometro_hz\":");
+        sj_numero(&s, sens->baro.hz, 1);
+        sj_printf(&s, ",\"gps_hz\":");
+        sj_numero(&s, sens->gps.hz, 1);
+        sj_printf(&s, ",\"gps_fix\":");
+        sj_bool(&s, sens->gps.fix);
+        sj_printf(&s, ",\"lidar_hz\":");
+        sj_numero(&s, sens->lidar.hz, 0);
+        sj_printf(&s, ",\"lidar_valido\":");
+        sj_bool(&s, sens->lidar.valido);
+    }
     sj_printf(&s, "}}");
     return sj_fin(&s);
 }
@@ -875,8 +980,10 @@ static void urlencode(const char *entrada, char *salida, size_t tam)
     salida[n] = '\0';
 }
 
-static bool pedir_token(void)
+// codigo: HTTP de la respuesta, o -1 si no hubo conexión (WiFi, DNS, túnel o API apagada).
+static bool pedir_token(int *codigo)
 {
+    *codigo = -1;
     char url[128], usuario[96], clave[192], cuerpo[320];
     static char resp[640];   // solo la usa tarea_enlace
     snprintf(url, sizeof(url), ESQUEMA_HTTP "://%s:%d/machine_rt/token_machine", CONFIG_DRON_API_HOST,
@@ -893,21 +1000,59 @@ static bool pedir_token(void)
     bool ok = false;
     if (esp_http_client_open(http, largo) == ESP_OK && esp_http_client_write(http, cuerpo, largo) == largo
         && esp_http_client_fetch_headers(http) >= 0) {
-        int codigo = esp_http_client_get_status_code(http);
+        *codigo = esp_http_client_get_status_code(http);
         int n = esp_http_client_read_response(http, resp, sizeof(resp) - 1);
         n = n > 0 ? n : 0;
         resp[n] = '\0';
         json_trozo_t obj;
-        ok = codigo == 200 && json_objeto_completo(resp, (size_t)n, &obj)
+        ok = *codigo == 200 && json_objeto_completo(resp, (size_t)n, &obj)
              && json_campo_texto(obj, "token", token, sizeof(token));
-        if (!ok) {
-            ESP_LOGE(TAG, "la API rechazó a la máquina '%s' (HTTP %d): %s", CONFIG_DRON_MACHINE_NAME, codigo, resp);
+        if (!ok && *codigo == 503) {
+            ESP_LOGW(TAG, "la API está en línea pero su base de datos no (HTTP 503)");
+        } else if (!ok) {
+            ESP_LOGE(TAG, "la API rechazó a la máquina '%s' (HTTP %d): %s", CONFIG_DRON_MACHINE_NAME, *codigo, resp);
         }
     } else {
         ESP_LOGE(TAG, "no se pudo conectar a %s", url);
     }
     esp_http_client_cleanup(http);
     return ok;
+}
+
+/*
+ * Cuánto esperar antes de volver a pedir el token.
+ *   intento:     0 en el primer fallo, 1 en el segundo, ...
+ *   codigo_http: -1 sin conexión · 503 API viva sin base de datos (MongoDB caído)
+ *                401 máquina o contraseña mal (Kconfig) · 502/504 el túnel no llega a la PC
+ * Antes era siempre 5 s: con la API colgada, el dron insistía cada ~20 s durante horas
+ * y cada intento ocupaba un hilo de la API 30 s.
+ */
+#define TOKEN_ESPERA_MIN_MS 5000
+#define TOKEN_ESPERA_MAX_MS 60000
+static uint32_t espera_reintento_token_ms(int intento, int codigo_http)
+{
+    // 401/403: nombre o contraseña de la máquina mal en Kconfig. Reintentar rápido no lo arregla
+    // (y llena el log de la API); se insiste cada minuto por si la dan de alta en el panel.
+    if (codigo_http == 401 || codigo_http == 403) return TOKEN_ESPERA_MAX_MS;
+    // Resto (-1 sin conexión, 503 sin base, 502/504 túnel): 5, 10, 20, 40, 60, 60... s.
+    // El tope de desplazamiento evita que 5000 << intento se desborde con muchos intentos.
+    uint32_t espera = TOKEN_ESPERA_MIN_MS << (intento < 4 ? intento : 4);
+    if (espera > TOKEN_ESPERA_MAX_MS) espera = TOKEN_ESPERA_MAX_MS;
+    // Hasta 1 s al azar: si se cae la API, los drones no reintentan todos en el mismo instante.
+    return espera + esp_random() % 1000;
+}
+
+// Bloquea hasta tener token. Solo la llama tarea_enlace (el dron ya está en failsafe sin enlace).
+static void obtener_token(void)
+{
+    for (int intento = 0;; intento++) {
+        int codigo;
+        if (pedir_token(&codigo)) return;
+        const uint32_t espera = espera_reintento_token_ms(intento, codigo);
+        ESP_LOGW(TAG, "token: intento %d falló (HTTP %d), reintento en %lu ms", intento + 1, codigo,
+                 (unsigned long)espera);
+        vTaskDelay(pdMS_TO_TICKS(espera));
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -963,11 +1108,14 @@ static bool esc_parecen_ok(const telemetria_vuelo_t *t)
 static void enviar_autoprueba(void)
 {
     telemetria_vuelo_t t;
+    estado_sensores_t sens;
     vuelo_leer_telemetria(&t);
+    sensores_leer(&sens);
     const bool esc_ok = esc_parecen_ok(&t);
-    ESP_LOGI(TAG, "autoprueba: IMU %s (%.0f Hz), ESC %s", t.imu_lista && t.lazo_hz >= 900.0f ? "OK" : "FALLA",
-             (double)t.lazo_hz, esc_ok ? "OK" : "FALLA");
-    enviar(respuesta, armar_autoprueba(respuesta, sizeof(respuesta), &t, esc_ok));
+    ESP_LOGI(TAG, "autoprueba: IMU %s (%.0f Hz), ESC %s, barómetro %.1f Hz, GPS %.1f Hz%s, LiDAR %.0f Hz",
+             t.imu_lista && t.lazo_hz >= 900.0f ? "OK" : "FALLA", (double)t.lazo_hz, esc_ok ? "OK" : "FALLA",
+             (double)sens.baro.hz, (double)sens.gps.hz, sens.gps.fix ? " con fix" : "", (double)sens.lidar.hz);
+    enviar(respuesta, armar_autoprueba(respuesta, sizeof(respuesta), &t, esc_ok, &sens));
 }
 
 /* ---------------------------------------------------------------------------
@@ -1148,6 +1296,9 @@ static void atender_comando(json_trozo_t msg, const char *accion)
         responder_empuje(false, NULL);
     } else if (strcmp(accion, "iniciar_autoprueba") == 0) {
         enviar_autoprueba();
+    } else if (strcmp(accion, "cero_altura") == 0) {
+        // Lo atiende la tarea del barómetro en su siguiente vuelta (toma 64 muestras).
+        sensores_pedir_cero_altura();
     } else if (strcmp(accion, "ota") == 0) {
         // ota_iniciar() rechaza si el dron está armado (plan 8) y avisa al panel.
         char ruta[96], version[32];
@@ -1285,7 +1436,7 @@ static void iniciar_websocket(void)
         .task_core_id_set = true,
         .task_core_id = NUCLEO_SISTEMA,
         // Un comando de hasta TAM_MENSAJE_MAX cabe en un solo evento (menos trozos).
-        .buffer_size = TAM_MENSAJE_MAX + 512,
+        .buffer_size = TAM_TELEMETRIA,   // la telemetría sale en UNA trama (entrantes: hasta 1024 B)
         .reconnect_timeout_ms = 3000,  // se reconecta solo y vuelve a mandar el token
         .network_timeout_ms = 10000,
         .ping_interval_sec = 10,
@@ -1310,13 +1461,15 @@ static void revisar_estado_dron(const telemetria_vuelo_t *t, uint32_t *ultimo_ca
                                 size_t tam_motivo)
 {
     static char m[640];
+    static estado_sensores_t sens;
     const bool motivo_cambio = strncmp(ultimo_motivo, t->motivo, tam_motivo) != 0;
     if (!forzar_estado_dron && t->cambios == *ultimo_cambios && !motivo_cambio) return;
     forzar_estado_dron = false;
     *ultimo_cambios = t->cambios;
     strncpy(ultimo_motivo, t->motivo, tam_motivo - 1);
     ultimo_motivo[tam_motivo - 1] = '\0';
-    enviar(m, armar_estado_dron(m, sizeof(m), t, ota_version_actual(), CONFIG_DRON_MACHINE_NAME, CON_BATERIA));
+    sensores_leer(&sens);
+    enviar(m, armar_estado_dron(m, sizeof(m), t, &sens, ota_version_actual(), CONFIG_DRON_MACHINE_NAME, CON_BATERIA));
 }
 
 /* PID que llegó armado: se guarda en cuanto el dron está desarmado. */
@@ -1357,13 +1510,12 @@ static void tarea_enlace(void *arg)
     while (!net_wifi_wait_connected(10000)) {
         ESP_LOGW(TAG, "esperando WiFi \"%s\"...", CONFIG_DRON_WIFI_SSID);
     }
-    while (!pedir_token()) {
-        vTaskDelay(pdMS_TO_TICKS(5000));
-    }
+    obtener_token();
     iniciar_websocket();
 
     static char mensaje[TAM_TELEMETRIA];
     static telemetria_vuelo_t t;
+    static estado_sensores_t sens;
     uint32_t ultimo_cambios = 0;
     static char ultimo_motivo[sizeof(t.motivo)];
     const TickType_t periodo = pdMS_TO_TICKS(1000 / CONFIG_DRON_TELEMETRIA_HZ);
@@ -1398,7 +1550,7 @@ static void tarea_enlace(void *arg)
             while (!net_wifi_wait_connected(10000)) {
                 ESP_LOGW(TAG, "esperando WiFi \"%s\"...", CONFIG_DRON_WIFI_SSID);
             }
-            while (!pedir_token()) vTaskDelay(pdMS_TO_TICKS(5000));
+            obtener_token();
             xEventGroupClearBits(eventos, BIT_TOKEN_MALO);
             iniciar_websocket();
             ultimo_conectado = siguiente = xTaskGetTickCount();
@@ -1410,7 +1562,7 @@ static void tarea_enlace(void *arg)
         if (xEventGroupGetBits(eventos) & BIT_TOKEN_MALO) {
             xEventGroupClearBits(eventos, BIT_TOKEN_MALO);
             ESP_LOGW(TAG, "pidiendo un token nuevo");
-            while (!pedir_token()) vTaskDelay(pdMS_TO_TICKS(5000));
+            obtener_token();
             siguiente = xTaskGetTickCount();
             continue;
         }
@@ -1420,7 +1572,8 @@ static void tarea_enlace(void *arg)
         revisar_estado_dron(&t, &ultimo_cambios, ultimo_motivo, sizeof(ultimo_motivo));
         guardar_pid_pendiente();
 
-        int n = armar_telemetria(mensaje, sizeof(mensaje), &t, net_wifi_get_rssi(), CON_BATERIA);
+        sensores_leer(&sens);
+        int n = armar_telemetria(mensaje, sizeof(mensaje), &t, &sens, net_wifi_get_rssi(), CON_BATERIA);
         if (n < 0) {
             ESP_LOGE(TAG, "la telemetría no cabe en %d B: no se envía", TAM_TELEMETRIA);
         } else if (esp_websocket_client_send_text(ws, mensaje, n, TIMEOUT_ENVIO) < 0) {

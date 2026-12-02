@@ -40,6 +40,10 @@ Decisiones de implementación que conviene saber:
 - **Acelerador en 0** (`potencia <= 0`): los 4 motores van al ralentí **sin correcciones**
   (con ralentí 0, todos a 1000 us). En el suelo las correcciones no sirven y harían
   que los motores aceleren de forma desigual sin que nadie lo pida.
+- **Compensación de arranque** (`mezclador_fijar_arranque`, solo sin tabla de empuje): cada ESC
+  arranca su motor a un pulso distinto (medido el 30-nov de 25 en 25 us tras calibrar los ESC: M3 1100, M4 1100, M1 1200, M2 1350 us).
+  El pulso lineal se remapea por tramos para que los 4 arranquen con el mismo empuje; 1000 y
+  `US_LINEAL_MAX` no cambian. Los valores salen de Kconfig (`DRON_ARRANQUE_Mx_US`, 0 = no compensar).
 - El ralentí es el piso normal de la potencia: `potencia < ralentí` sin corrección no
   marca `saturado`. `saturado` solo se activa si la corrección obligó a mover la potencia
   o a escalar la corrección.
