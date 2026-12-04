@@ -286,6 +286,64 @@ static void prueba_rampa(void)
     REVISAR(n == 115);
 }
 
+/* Curvas de empuje (0.1.6): inversa exacta, sin extrapolar, prioridad sobre la tabla. */
+static void prueba_curvas(void)
+{
+    const curva_empuje_t lin = { CURVA_LINEAL, 1100.0f, 0.6f, 0.0f, 1700.0f };              /* 360 g a 1700 */
+    const curva_empuje_t ex  = { CURVA_EXPONENCIAL, 1192.0f, 181.85f, 0.0018f, 1950.0f };  /* M1 medido */
+    REVISAR(curva_es_valida(&lin) && curva_es_valida(&ex));
+    REVISAR_CERCA(curva_gramos(&lin, 1400.0f), 180.0f, 0.01f);
+    REVISAR_CERCA(curva_gramos(&lin, 1000.0f), 0.0f, 0.0f);      /* debajo de u0: 0 */
+    REVISAR_CERCA(curva_gramos(&lin, 2000.0f), 360.0f, 0.01f);   /* encima de us_max: plano */
+    REVISAR_CERCA(curva_gramos(&ex, 1950.0f), 530.0f, 2.0f);
+    /* La inversa devuelve el pulso exacto (ida y vuelta) en todo el rango medido. */
+    for (float g = 10.0f; g <= 350.0f; g += 20.0f) {
+        REVISAR_CERCA(curva_gramos(&lin, curva_us(&lin, g)), g, 0.05f);
+        REVISAR_CERCA(curva_gramos(&ex, curva_us(&ex, g)), g, 0.05f);
+    }
+    REVISAR_CERCA(curva_us(&ex, 0.0f), (float)ESC_US_PARADO, 0.0f);
+    REVISAR_CERCA(curva_us(&ex, 5000.0f), 1950.0f, 0.0f);        /* nunca pasa de us_max */
+    /* Siempre crece. */
+    float previo = -1.0f;
+    for (float us = 1192.0f; us <= 1950.0f; us += 10.0f) { REVISAR(curva_gramos(&ex, us) > previo); previo = curva_gramos(&ex, us); }
+    /* Inválidas. */
+    const curva_empuje_t malas[] = {
+        { CURVA_LINEAL, 1100.0f, -0.6f, 0.0f, 1700.0f },        /* a <= 0 */
+        { CURVA_EXPONENCIAL, 1100.0f, 100.0f, 0.0f, 1700.0f },  /* b = 0 */
+        { CURVA_LINEAL, 1100.0f, 0.6f, 0.0f, 2100.0f },         /* us_max > 2000 */
+        { CURVA_LINEAL, 1700.0f, 0.6f, 0.0f, 1600.0f },         /* us_max <= u0 */
+        { CURVA_LINEAL, 1100.0f, 0.001f, 0.0f, 1200.0f },       /* < 20 g a us_max */
+        { CURVA_NINGUNA, 1100.0f, 0.6f, 0.0f, 1700.0f },
+    };
+    for (unsigned k = 0; k < sizeof(malas) / sizeof(malas[0]); k++) REVISAR(!curva_es_valida(&malas[k]));
+
+    /* Las 4 medidas el 3-dic: común = la menor (M4 a 1650 us ~ 339 g). */
+    const curva_empuje_t medidas[NUM_MOTORES] = {
+        { CURVA_EXPONENCIAL, 1192.0f, 181.85f, 0.0018f, 1950.0f },
+        { CURVA_EXPONENCIAL, 1345.0f, 405.55f, 0.00365f, 1600.0f },
+        { CURVA_EXPONENCIAL, 1084.0f, 209.31f, 0.00164f, 1750.0f },
+        { CURVA_EXPONENCIAL, 1097.0f, 134.16f, 0.00228f, 1650.0f },
+    };
+    REVISAR(mezclador_fijar_curvas(medidas));
+    REVISAR_CERCA(mezclador_curvas_comun_g(), 339.0f, 2.0f);
+    /* Prioridad sobre la tabla y mismos gramos en los 4. */
+    tabla_empuje_t t = tabla_prueba();
+    for (float e = 0.1f; e <= 1.0f; e += 0.1f) {
+        const float g = e * mezclador_curvas_comun_g();
+        for (int m = 0; m < NUM_MOTORES; m++) REVISAR_CERCA(curva_gramos(&medidas[m], (float)empuje_a_us(&t, m, e)), g, 3.0f);
+    }
+    REVISAR(empuje_a_us(&t, MOTOR_M4, 1.0f) == 1650);       /* el motor más débil llega a su último pulso medido */
+    REVISAR(empuje_a_us(&t, MOTOR_M2, 1.0f) < 1600);        /* el fuerte no */
+    REVISAR(empuje_a_us(&t, MOTOR_M1, 0.0f) == ESC_US_PARADO);
+    /* Una inválida: no se fija ninguna y vuelve la tabla. */
+    curva_empuje_t una_mala[NUM_MOTORES];
+    for (int m = 0; m < NUM_MOTORES; m++) una_mala[m] = medidas[m];
+    una_mala[2].a = -1.0f;
+    REVISAR(!mezclador_fijar_curvas(una_mala));
+    REVISAR_CERCA(mezclador_curvas_comun_g(), 0.0f, 0.0f);
+    REVISAR(!mezclador_fijar_curvas(NULL));
+}
+
 int main(void)
 {
     CORRER(prueba_signo_alabeo);
@@ -301,6 +359,7 @@ int main(void)
     CORRER(prueba_acelerador);
     CORRER(prueba_espejo_guinada);
     CORRER(prueba_rampa);
+    CORRER(prueba_curvas);
     CORRER(prueba_compensar_arranque);   /* al final: deja el mezclador sin compensar */
     return resultado_pruebas();
 }

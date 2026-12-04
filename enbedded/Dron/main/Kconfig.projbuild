@@ -64,6 +64,15 @@ menu "Dron SAMATI v1 mejorado"
             escalones grandes que hacen perder la sincronía a los ESC con hélices de 10".
             Solo actúa ARMADO; al desarmar o en paro los motores se cortan al instante.
 
+    config DRON_CURVAS_EMPUJE
+        bool "Usar las curvas de empuje medidas (main/curvas_empuje.h)"
+        default y
+        help
+            Ecuación de empuje de cada motor medida con báscula (3-dic-2026). Con ella el
+            mezclador da a cada motor el pulso que produce los mismos gramos que los demás.
+            Tiene prioridad sobre la tabla de empuje guardada en NVS y sobre el mapeo lineal.
+            Nunca manda más pulso que el último medido de cada motor.
+
     config DRON_GIRO_ESPEJO
         bool "Hélices en patrón espejo (M1/M4 CCW, M2/M3 CW)"
         default n

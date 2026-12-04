@@ -83,7 +83,7 @@ cámara y servos false.
 | `pid` | `"pid":{eje:{kp,ki,kd}}` | siempre | valida, aplica, guarda, responde `pid` |
 | `pid_leer` | — | siempre | responde `pid` |
 | `iniciar_autoprueba` | — | siempre | responde `autoprueba` |
-| `probar_motor` | `"motor":1..4, "us":1000..2000` | banco + DESARMADO | ese motor a `min(us, 1500)` µs durante 3 s (repetir para seguir) |
+| `probar_motor` | `"motor":1..4, "us":1000..2000` | banco + DESARMADO | ese motor a `us` µs durante 3 s (repetir para seguir). Sin tope propio desde 0.1.5: **con hélices, dron sujeto** |
 | `calibrar_esc` | `"paso":"max"\|"min"\|"fin"` | banco + DESARMADO | max: los 4 a 2000 µs · min: los 4 a 1000 µs · fin: termina (guiado por el panel; NUNCA automático) |
 | `empuje_guardar` | `"tabla_empuje":[[8 números ≥ 0]×4]` (gramos en los puntos 1100..1800) | DESARMADO | valida, guarda en NVS, responde `empuje` |
 | `empuje_leer` | — | siempre | responde `empuje` |

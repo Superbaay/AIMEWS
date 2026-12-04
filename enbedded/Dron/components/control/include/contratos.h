@@ -202,6 +202,25 @@ typedef struct {
     float gramos[NUM_MOTORES][EMPUJE_PUNTOS];   /* empuje medido en cada punto de EMPUJE_US_TABLA */
 } tabla_empuje_t;
 
+/* Curvas de empuje por motor (0.1.6): ecuación ajustada a lo medido con báscula. Si están
+ * fijadas (mezclador_fijar_curvas) tienen PRIORIDAD sobre la tabla y sobre el mapeo lineal.
+ *   LINEAL:      g = a·(us − u0)
+ *   EXPONENCIAL: g = a·(e^(b·(us − u0)) − 1)
+ * Debajo de u0 el empuje es 0; encima de us_max (último pulso MEDIDO) no se supone más empuje:
+ * nunca se extrapola, y el pulso que se manda nunca pasa de us_max. */
+typedef enum { CURVA_NINGUNA = 0, CURVA_LINEAL = 1, CURVA_EXPONENCIAL = 2 } tipo_curva_t;
+
+typedef struct {
+    tipo_curva_t tipo;
+    float u0;       /* us con empuje 0 (arranque de la curva) */
+    float a;        /* LINEAL: g/us · EXPONENCIAL: g */
+    float b;        /* EXPONENCIAL: 1/us (LINEAL: sin uso) */
+    float us_max;   /* último pulso medido */
+} curva_empuje_t;
+
+#define CURVA_GRAMOS_MIN        20.0f   /* una curva que a us_max da menos de esto no sirve */
+#define CURVA_GRAMOS_MAX        5000.0f
+
 /* Linealización (plan 5.6b):
  *  - Con tabla válida: "empuje común máximo" = el MENOR de gramos[i][último] de los 4
  *    motores (todos pueden darlo). Empuje pedido e_i (0..1) -> gramos = e_i * común ->
@@ -273,7 +292,7 @@ typedef enum { MODO_VUELO = 0, MODO_BANCO } modo_t;
 #define BATERIA_V_CELDA_MIN     3.3f    /* no armar por debajo */
 
 /* ------------------------------------------------- banco (pruebas 7.x) */
-#define BANCO_MOTOR_US_MAX      1500u   /* probar_motor: tope sin hélices */
+#define BANCO_MOTOR_US_MAX      ESC_US_MAXIMO   /* probar_motor: sin tope propio desde 0.1.5 (pedido del usuario para medir la tabla de empuje con hélices hasta 1800+) */
 #define BANCO_MOTOR_TIMEOUT_MS  3000u   /* probar_motor se apaga solo si no se repite */
 
 #ifdef __cplusplus

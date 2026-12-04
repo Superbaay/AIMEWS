@@ -41,6 +41,7 @@
 #include "controlador.h"
 #include "esc_pwm.h"
 #include "mezclador.h"
+#include "curvas_empuje.h"
 #include "mpu6x00.h"
 #include "vuelo_estado.h"
 
@@ -338,7 +339,7 @@ static void atender_comando(const comando_vuelo_t *c, const entradas_armado_t *e
         }
         uint16_t us = c->dato.motor.us;
         if (us < ESC_US_PARADO) us = ESC_US_PARADO;
-        if (us > BANCO_MOTOR_US_MAX) us = BANCO_MOTOR_US_MAX;  /* tope sin hélices */
+        if (us > BANCO_MOTOR_US_MAX) us = BANCO_MOTOR_US_MAX;  /* = ESC_US_MAXIMO (sin tope propio) */
         v.banco_motor = c->dato.motor.indice;
         v.banco_us = us;
         v.banco_hasta_us = ahora_us + (int64_t)BANCO_MOTOR_TIMEOUT_MS * 1000;
@@ -663,6 +664,16 @@ void tarea_vuelo(void *arg)
     {
         const uint16_t arranque[NUM_MOTORES] = { CONFIG_DRON_ARRANQUE_M1_US, CONFIG_DRON_ARRANQUE_M2_US,
                                                  CONFIG_DRON_ARRANQUE_M3_US, CONFIG_DRON_ARRANQUE_M4_US };
+#ifdef CONFIG_DRON_CURVAS_EMPUJE
+        if (mezclador_fijar_curvas(CURVAS_EMPUJE_MEDIDAS)) {
+            ESP_LOGI(TAG, "curvas de empuje medidas activas: común %.0f g por motor (prioridad sobre la tabla)",
+                     (double)mezclador_curvas_comun_g());
+        } else {
+            ESP_LOGE(TAG, "curvas de empuje NO válidas: se usa la tabla o el mapeo lineal");
+        }
+#else
+        mezclador_fijar_curvas(NULL);
+#endif
 #ifdef CONFIG_DRON_GIRO_ESPEJO
         mezclador_fijar_espejo(true);
         ESP_LOGI(TAG, "hélices en patrón ESPEJO (M1/M4 CCW, M2/M3 CW): guiñada invertida");

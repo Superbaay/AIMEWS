@@ -169,7 +169,7 @@ lee cada 2 muestras). `err` = reinicios del FIFO (desbordado o desalineado), acu
   si lee más de 5 V** ("desconecta la bateria antes de calibrar"); sin el divisor no lo puede comprobar
   y depende de que sigas el orden. Si el panel se cuelga en "max", el firmware vuelve solo a 1000 µs a los 30 s. Los pitidos exactos
   dependen del firmware del ESC (**TODO(Baay):** anota marca y firmware cuando los sepas).
-- **c.** Cada motor por separado: `probar_motor` (1..4, hasta 1500 µs, se apaga solo a los 3 s). Debe girar
+- **c.** Cada motor por separado: `probar_motor` (1..4, hasta 2000 µs desde 0.1.5, se apaga solo a los 3 s). Debe girar
   el motor correcto y hacia el lado correcto (M1/M4 CW, M2/M3 CCW vistos desde arriba). Si gira al revés,
   intercambia **dos** de sus tres cables de fase.
 - **d.** Armado y desarmado desde el panel, **PARO**, y que **no** arma si no está nivelado o si la potencia

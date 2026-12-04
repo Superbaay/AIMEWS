@@ -142,9 +142,78 @@ static float gramos_a_us(const float g_tabla[EMPUJE_PUNTOS], float gramos)
     return (float)US_TABLA[EMPUJE_PUNTOS - 1] + (gramos - g_tabla[EMPUJE_PUNTOS - 1]) * pendiente;
 }
 
+/* ---------------------------------------------------------------------------
+ *  Curvas de empuje por motor (0.1.6)
+ * ------------------------------------------------------------------------- */
+
+static bool usar_curvas = false;
+static curva_empuje_t curvas_motor[NUM_MOTORES];
+static float curvas_comun = 0.0f;
+
+float curva_gramos(const curva_empuje_t *c, float us)
+{
+    if (c == NULL || !(us > c->u0)) return 0.0f;
+    float d = ((us > c->us_max) ? c->us_max : us) - c->u0;   /* plano encima de us_max: sin extrapolar */
+    switch (c->tipo) {
+    case CURVA_LINEAL:      return c->a * d;
+    case CURVA_EXPONENCIAL: return c->a * (expf(c->b * d) - 1.0f);
+    default:                return 0.0f;
+    }
+}
+
+float curva_us(const curva_empuje_t *c, float gramos)
+{
+    if (c == NULL || !(gramos > 0.0f)) return (float)ESC_US_PARADO;
+    float d;
+    switch (c->tipo) {
+    case CURVA_LINEAL:      d = gramos / c->a; break;
+    case CURVA_EXPONENCIAL: d = logf(1.0f + gramos / c->a) / c->b; break;
+    default:                return (float)ESC_US_PARADO;
+    }
+    return acotar(c->u0 + d, c->u0, c->us_max);
+}
+
+bool curva_es_valida(const curva_empuje_t *c)
+{
+    if (c == NULL) return false;
+    if (c->tipo != CURVA_LINEAL && c->tipo != CURVA_EXPONENCIAL) return false;
+    if (!isfinite(c->u0) || !isfinite(c->a) || !isfinite(c->b) || !isfinite(c->us_max)) return false;
+    if (!(c->a > 0.0f)) return false;
+    if (c->tipo == CURVA_EXPONENCIAL && !(c->b > 0.0f && c->b < 0.1f)) return false;
+    if (!(c->u0 >= (float)ESC_US_PARADO && c->us_max > c->u0 && c->us_max <= (float)ESC_US_MAXIMO)) return false;
+    const float g_max = curva_gramos(c, c->us_max);
+    return isfinite(g_max) && g_max >= CURVA_GRAMOS_MIN && g_max <= CURVA_GRAMOS_MAX;
+}
+
+bool mezclador_fijar_curvas(const curva_empuje_t curvas[NUM_MOTORES])
+{
+    usar_curvas = false;
+    curvas_comun = 0.0f;
+    if (curvas == NULL) return false;
+    float comun = CURVA_GRAMOS_MAX;
+    for (int m = 0; m < NUM_MOTORES; m++) {
+        if (!curva_es_valida(&curvas[m])) return false;
+        const float g = curva_gramos(&curvas[m], curvas[m].us_max);
+        if (g < comun) comun = g;   /* el MENOR de los máximos: lo que los 4 pueden dar a la vez */
+    }
+    for (int m = 0; m < NUM_MOTORES; m++) curvas_motor[m] = curvas[m];
+    curvas_comun = comun;
+    usar_curvas = true;
+    return true;
+}
+
+float mezclador_curvas_comun_g(void)
+{
+    return usar_curvas ? curvas_comun : 0.0f;
+}
+
 uint16_t empuje_a_us(const tabla_empuje_t *tabla, int motor, float empuje)
 {
     empuje = acotar(empuje, 0.0f, 1.0f);
+    if (usar_curvas && motor >= 0 && motor < NUM_MOTORES) {
+        /* Mismos gramos para los 4: cada motor recibe el pulso que da esos gramos según SU curva. */
+        return redondear_us(curva_us(&curvas_motor[motor], empuje * curvas_comun));
+    }
     if (motor >= 0 && motor < NUM_MOTORES && tabla_empuje_es_valida(tabla)) {
         /* Se pide EMPUJE (gramos), no "señal": cada motor+ESC recibe el pulso que
          * da esos gramos según su propia curva. El motor más fuerte recibe menos us. */

@@ -37,6 +37,17 @@ void mezclador_fijar_espejo(bool espejo);
  * Evita escalones grandes de pulso, que con hélices grandes hacen perder la sincronía al ESC. */
 uint16_t mezclador_rampa(uint16_t actual, uint16_t pedido, uint16_t paso_max_us);
 
+/* Curvas de empuje (contratos.h): gramos que da la curva a "us" (0 debajo de u0, plano encima de
+ * us_max) y su inversa exacta: pulso para "gramos" (1000 si gramos <= 0; acotado a [u0, us_max]). */
+float curva_gramos(const curva_empuje_t *c, float us);
+float curva_us(const curva_empuje_t *c, float gramos);
+bool curva_es_valida(const curva_empuje_t *c);
+
+/* Fija las 4 curvas (NULL = quitarlas). Si alguna no es válida no fija NINGUNA y devuelve false.
+ * Con curvas, el empuje común máximo = la MENOR de las curva_gramos(us_max) de los 4. */
+bool mezclador_fijar_curvas(const curva_empuje_t curvas[NUM_MOTORES]);
+float mezclador_curvas_comun_g(void);   /* 0 si no hay curvas fijadas */
+
 /* La tabla sirve si tabla->valida == true (la puso quien la guardó) Y cada motor tiene gramos >= 0 y estrictamente crecientes y el
  * último punto > 0. Si no, se usa el mapeo lineal (y se avisa en telemetría). */
 bool tabla_empuje_es_valida(const tabla_empuje_t *tabla);

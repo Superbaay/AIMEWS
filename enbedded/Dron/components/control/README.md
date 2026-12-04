@@ -126,3 +126,10 @@ ajustan a ojo**.
 Ejercicio 3 del plan, con estas pruebas: cambiar `r_medida` de `AJUSTE_SINTETICO` en
 `test/prueba_actitud.c` a 30 (×10), recompilar y graficar el CSV: el Kalman se vuelve más
 suave pero tarda más en seguir el ángulo (le cree menos al acelerómetro).
+
+## Curvas de empuje por motor (0.1.6)
+`mezclador_fijar_curvas()`: una ecuación por motor (LINEAL `g = a·(us−u0)` o EXPONENCIAL `g = a·(e^(b·(us−u0))−1)`)
+con su último pulso medido (`us_max`). Si están fijadas tienen prioridad sobre la tabla y el mapeo lineal: el empuje
+pedido (0..1) se pasa a gramos con el empuje común (la menor de las `curva_gramos(us_max)`) y cada motor recibe la
+inversa exacta de SU curva, acotada a `[u0, us_max]` (nunca se extrapola). Las curvas medidas están en
+`main/curvas_empuje.h` (Kconfig `DRON_CURVAS_EMPUJE`). Pruebas: `prueba_curvas`.

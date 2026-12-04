@@ -215,7 +215,7 @@ static void prueba_comandos(void)
     REVISA(parsear_comando_vuelo(objeto("{\"modo\":\"vuelo\"}"), "modo", &c, error, sizeof(error)) == 1
            && c.dato.modo == MODO_VUELO);
     REVISA(parsear_comando_vuelo(objeto("{\"modo\":\"altitud\"}"), "modo", &c, error, sizeof(error)) == -1);
-    // probar_motor: motor 1..4 -> índice 0..3; us limitado a BANCO_MOTOR_US_MAX.
+    // probar_motor: motor 1..4 -> índice 0..3; us hasta BANCO_MOTOR_US_MAX (= ESC_US_MAXIMO desde 0.1.5).
     for (int motor = 1; motor <= 4; motor++) {
         char t[96];
         snprintf(t, sizeof(t), "{\"action\":\"probar_motor\",\"motor\":%d,\"us\":1200}", motor);
@@ -224,6 +224,8 @@ static void prueba_comandos(void)
     }
     REVISA(parsear_comando_vuelo(objeto("{\"motor\":2,\"us\":2000}"), "probar_motor", &c, error, sizeof(error)) == 1
            && c.dato.motor.us == BANCO_MOTOR_US_MAX);
+    REVISA(parsear_comando_vuelo(objeto("{\"motor\":3,\"us\":1800}"), "probar_motor", &c, error, sizeof(error)) == 1
+           && c.dato.motor.us == 1800);   /* ya no se recorta a 1500 */
     REVISA(parsear_comando_vuelo(objeto("{\"motor\":0,\"us\":1200}"), "probar_motor", &c, error, sizeof(error)) == -1);
     REVISA(parsear_comando_vuelo(objeto("{\"motor\":5,\"us\":1200}"), "probar_motor", &c, error, sizeof(error)) == -1);
     REVISA(parsear_comando_vuelo(objeto("{\"motor\":1,\"us\":999}"), "probar_motor", &c, error, sizeof(error)) == -1);
