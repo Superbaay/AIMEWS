@@ -20,6 +20,9 @@ API/secret_key.txt
 # Clave para subir y desplegar firmware OTA desde esta PC sin usuario (enbedded/tools/ota_subir.py)
 API/ota_deploy_key.txt
 
+# Avisos de alertas a Protección Civil (credenciales SMTP / bot de Telegram): copia de notificaciones.ejemplo.json
+API/notificaciones.json
+
 # --- Credenciales y salidas locales en TODO el repo (red de seguridad global) ---
 # Cada ejemplo ESP-IDF tiene su .gitignore, pero un ejemplo nuevo puede no traerlo:
 # estas reglas valen para cualquier carpeta.

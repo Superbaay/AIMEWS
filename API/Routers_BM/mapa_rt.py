@@ -10,13 +10,13 @@ def (no async): consulta Mongo y FastAPI la corre en un hilo aparte.
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.staticfiles import StaticFiles
 
-from Library import mapa_bm, segurity_bm
+from Library import mapa_bm, security_bm
 
 router = APIRouter(tags=["Mapa"])
 
 
 @router.get("/mapa/zonas")
-def get_zonas(token: dict = Depends(segurity_bm.verify_role_Depends_3)):
+def get_zonas(token: dict = Depends(security_bm.verify_role_Depends_3)):
     return mapa_bm.zonas_activas()
 
 
@@ -32,4 +32,4 @@ class archivos_mapa(StaticFiles):
         try:
             await super().check_config()
         except RuntimeError:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Map files not found")
+            raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Map files not found") from None

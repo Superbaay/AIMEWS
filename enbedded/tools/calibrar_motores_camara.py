@@ -19,6 +19,9 @@ sin hélice gira a cientos de vueltas/s: la imagen sólo da un giro falso (alias
 Uso:
     python enbedded/tools/calibrar_motores_camara.py --login        # pide usuario/clave una vez (24 h)
     python enbedded/tools/calibrar_motores_camara.py --us 1150 1250 1350
+    python enbedded/tools/calibrar_motores_camara.py --logout       # borra el token guardado
+El token del panel se guarda en %LOCALAPPDATA%/samati/token_banco.txt con permisos solo para tu usuario
+(no en %TEMP%), o va en la variable SAMATI_TOKEN y no se guarda.
 SEGURIDAD: sin hélices o con el dron sujeto. Tope del firmware: 1500 us, 3 s por orden.
 """
 import argparse
@@ -36,7 +39,9 @@ from pathlib import Path
 
 import numpy as np
 
-ruta_token = Path(tempfile.gettempdir()) / "samati_token_banco.txt"
+carpeta_privada = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "samati"
+ruta_token = carpeta_privada / "token_banco.txt"
+ruta_token_vieja = Path(tempfile.gettempdir()) / "samati_token_banco.txt"   # versiones anteriores (L8-09)
 # Posición de cada ESC según enbedded/Dron/main/pines.h (frente = arriba de la imagen)
 posiciones = {1: "atrás-derecha", 2: "frente-derecha", 3: "atrás-izquierda", 4: "frente-izquierda"}
 giro_esperado = {1: "CW", 2: "CCW", 3: "CCW", 4: "CW"}
@@ -45,15 +50,56 @@ giro_esperado = {1: "CW", 2: "CCW", 3: "CCW", 4: "CW"}
 # ---------------------------------------------------------------------------
 #  API
 # ---------------------------------------------------------------------------
+def solo_para_mi(ruta):
+    """Quita la herencia de permisos y deja acceso solo al usuario actual (icacls, sin ventana)."""
+    usuario = os.environ.get("USERNAME")
+    if os.name != "nt" or not usuario:
+        os.chmod(ruta, 0o600)
+        return
+    subprocess.run(["icacls", str(ruta), "/inheritance:r", "/grant:r", f"{usuario}:F"], check=True,
+                   capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def guardar_token(token):
+    carpeta_privada.mkdir(parents=True, exist_ok=True)
+    temporal = ruta_token.with_suffix(".tmp")
+    temporal.write_text("", encoding="utf-8")
+    solo_para_mi(temporal)                      # permisos ANTES de escribir el secreto
+    temporal.write_text(token, encoding="utf-8")
+    os.replace(temporal, ruta_token)
+    ruta_token_vieja.unlink(missing_ok=True)
+
+
+def abrir_url(peticion, timeout=10):
+    """urlopen solo para http(s): una --api con file:// u otro esquema no debe leer archivos locales (ruff S310)."""
+    url = peticion.full_url if isinstance(peticion, urllib.request.Request) else peticion
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise SystemExit(f"URL de la API no válida (solo http/https): {url}")
+    return urllib.request.urlopen(peticion, timeout=timeout)  # noqa: S310 - esquema verificado arriba
+
+
+def extraer_token(respuesta):
+    """access_token de la respuesta de /token, o None (nunca se imprime la respuesta)."""
+    token = respuesta.get("access_token") if isinstance(respuesta, dict) else respuesta
+    return token if isinstance(token, str) and token.strip() else None
+
+
 def login(api):
     usuario = input("Usuario del panel: ").strip()
     clave = getpass.getpass("Contraseña: ")
     cuerpo = urllib.parse.urlencode({"username": usuario, "password": clave}).encode()
-    with urllib.request.urlopen(urllib.request.Request(api + "/token", data=cuerpo), timeout=10) as r:
-        token = json.loads(r.read())
-    token = token.get("access_token", token) if isinstance(token, dict) else token
-    ruta_token.write_text(token, encoding="utf-8")
-    print(f"Token guardado en {ruta_token} (vale 24 h)")
+    with abrir_url(urllib.request.Request(api + "/token", data=cuerpo)) as r:  # noqa: S310 - abrir_url verifica el esquema
+        token = extraer_token(json.loads(r.read()))
+    if token is None:
+        sys.exit("La API no devolvió un access_token: no se guardó nada")
+    guardar_token(token.strip())
+    print(f"Token guardado en {ruta_token} (solo tu usuario puede leerlo; vale 24 h; --logout lo borra)")
+
+
+def logout():
+    for ruta in (ruta_token, ruta_token_vieja):
+        ruta.unlink(missing_ok=True)
+    print("Token borrado")
 
 
 def leer_token():
@@ -65,8 +111,8 @@ def leer_token():
 
 
 def drones_conectados(api, token):
-    req = urllib.request.Request(api + "/ws/drones", headers={"Authorization": "Bearer " + token})
-    with urllib.request.urlopen(req, timeout=10) as r:
+    req = urllib.request.Request(api + "/ws/drones", headers={"Authorization": "Bearer " + token})  # noqa: S310 - abrir_url verifica el esquema
+    with abrir_url(req) as r:
         return json.loads(r.read())
 
 
@@ -98,6 +144,7 @@ class panel:
         self.vuelo = None
         self.respuestas = []
         self.motores_vistos = []        # (t, motores_us) durante la prueba
+        self.cerrado = None             # motivo si el WebSocket se cerró o falló (L8-14)
         self.ws.send(json.dumps({"token": token, "machine": maquina}))
         threading.Thread(target=self.leer, daemon=True).start()
 
@@ -116,8 +163,9 @@ class panel:
                     self.motores_vistos.append((time.monotonic(), list(vuelo["motores_us"])))
                 if msg.get("tipo") == "comando":
                     self.respuestas.append(msg)
-        except Exception:
-            pass
+            self.cerrado = "el WebSocket del panel se cerró"
+        except Exception as error:
+            self.cerrado = f"el WebSocket del panel falló: {type(error).__name__}: {error}"
 
     def comando(self, accion, **datos):
         self.ws.send(json.dumps({"tipo": "comando", "action": accion, "machine": self.maquina, **datos}))
@@ -142,9 +190,16 @@ def grabar(destino, segundos, camara, microfono):
 
 
 def cuadros_gris(video, ancho=320, alto=180):
+    """Cuadros en uint8 (1 B por píxel): se pasan a float solo los tramos que se analizan (L8-14)."""
     crudo = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(video), "-vf", f"scale={ancho}:{alto}",
                             "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
-    return np.frombuffer(crudo, np.uint8).reshape(-1, alto, ancho).astype(np.float32), 30.0
+    return np.frombuffer(crudo, np.uint8).reshape(-1, alto, ancho), 30.0
+
+
+def normalizar(cuadros):
+    """float32 con cada cuadro dividido entre su brillo medio (un cambio de exposición no es movimiento)."""
+    c = cuadros.astype(np.float32)
+    return c / np.maximum(c.mean(axis=(1, 2), keepdims=True), 1e-6) * 128.0
 
 
 def audio_mono(video, fs=44100):
@@ -163,8 +218,8 @@ def tramo(cuadros, fps, t0, t1):
 
 
 def mapa_movimiento(cuadros, fps, t_cmd):
-    ref = np.median(tramo(cuadros, fps, t_cmd - 1.0, t_cmd - 0.1), axis=0)
-    giro = tramo(cuadros, fps, t_cmd + 0.8, t_cmd + 2.8)
+    ref = np.median(normalizar(tramo(cuadros, fps, t_cmd - 1.0, t_cmd - 0.1)), axis=0)
+    giro = normalizar(tramo(cuadros, fps, t_cmd + 0.8, t_cmd + 2.8))
     return np.abs(giro - ref).mean(axis=0)
 
 
@@ -217,8 +272,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--api", default=os.environ.get("SAMATI_API_URL", "http://127.0.0.1:8001"))
     ap.add_argument("--login", action="store_true")
+    ap.add_argument("--logout", action="store_true", help="borra el token guardado")
     ap.add_argument("--maquina", default=None, help="por defecto, el único dron conectado")
-    ap.add_argument("--motores", type=int, nargs="+", default=[1, 2, 3, 4])
+    ap.add_argument("--motores", type=int, nargs="+", default=[1, 2, 3, 4], choices=[1, 2, 3, 4])
     ap.add_argument("--us", type=int, nargs="+", default=[1150, 1250, 1350])
     ap.add_argument("--polos", type=int, default=14, help="imanes del motor (2212: 14)")
     ap.add_argument("--camara", default="GENERAL WEBCAM")
@@ -226,6 +282,8 @@ def main():
     ap.add_argument("--salida", default=str(Path(tempfile.gettempdir()) / "samati_motores"))
     ap.add_argument("--solo-analizar", action="store_true", help="reusa grabacion.mkv de --salida")
     args = ap.parse_args()
+    if args.logout:
+        return logout()
     if args.login:
         return login(args.api)
     if any(not 1000 <= u <= 1500 for u in args.us):
@@ -259,27 +317,40 @@ def main():
         duracion = asentar_s + len(pruebas) * ciclo_s + 1.0
         print(f"Dron {maquina} en banco. {len(pruebas)} pruebas, {duracion:.0f} s de grabación.")
         proc = grabar(video, duracion, args.camara, args.microfono)
-        t_video0 = time.monotonic() + retraso_ffmpeg_s
-        time.sleep(asentar_s)
-        registro = []
-        for m, us in pruebas:
-            print(f"  M{m} ({posiciones[m]}) a {us} us…", flush=True)
-            p.motores_vistos.clear()
-            t_cmd = time.monotonic() - t_video0
-            p.comando("probar_motor", motor=m, us=us)
-            time.sleep(ciclo_s)
-            vistos = [mu for _, mu in p.motores_vistos if any(v > 1000 for v in mu)]
-            registro.append({"motor": m, "us": us, "t_cmd": round(t_cmd, 3), "motores_us": vistos[:2],
-                             "respuesta": (p.respuestas[-1:] or [{}])[0].get("api_response")})
-        (salida / "registro.json").write_text(json.dumps(registro, indent=1, ensure_ascii=False), encoding="utf-8")
+        terminado = False
         try:
-            proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
+            t_video0 = time.monotonic() + retraso_ffmpeg_s
+            time.sleep(asentar_s)
+            registro = []
+            for m, us in pruebas:
+                if p.cerrado:
+                    sys.exit(f"Prueba abortada: {p.cerrado}")
+                print(f"  M{m} ({posiciones[m]}) a {us} us…", flush=True)
+                p.motores_vistos.clear()
+                t_cmd = time.monotonic() - t_video0
+                p.comando("probar_motor", motor=m, us=us)
+                time.sleep(ciclo_s)
+                vistos = [mu for _, mu in p.motores_vistos if any(v > 1000 for v in mu)]
+                registro.append({"motor": m, "us": us, "t_cmd": round(t_cmd, 3), "motores_us": vistos[:2],
+                                 "respuesta": (p.respuestas[-1:] or [{}])[0].get("api_response")})
+            (salida / "registro.json").write_text(json.dumps(registro, indent=1, ensure_ascii=False), encoding="utf-8")
+            try:
+                proc.wait(timeout=30)
+                terminado = True
+            except subprocess.TimeoutExpired:
+                pass
+        finally:
+            # Pase lo que pase: ffmpeg no queda grabando y el dron vuelve a modo vuelo (L8-14)
+            if not terminado and proc.poll() is None:
+                proc.terminate()
+            if not p.cerrado:
+                try:
+                    p.comando("modo", modo="vuelo")
+                except Exception as error:
+                    print(f"No se pudo devolver el dron a modo vuelo: {error}")
 
     registro = json.loads((salida / "registro.json").read_text(encoding="utf-8"))
     cuadros, fps = cuadros_gris(video)
-    cuadros = cuadros / cuadros.mean(axis=(1, 2), keepdims=True) * 128.0
     senal, fs = audio_mono(video)
     resultados = []
     for r in registro:

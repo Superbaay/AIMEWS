@@ -10,7 +10,7 @@ import pytest
 
 import main
 from conftest import token_usuario
-from Library import mapa_bm, segurity_bm
+from Library import mapa_bm, security_bm
 from Library.db_bm import siguiente_numero
 
 origen_sitio = "http://127.0.0.1:5500"
@@ -25,7 +25,7 @@ def auth(token):
 def tokens(db):
     #rol_efectivo vuelve a leer el rol en la base: los usuarios tienen que existir.
     #Con password, como un usuario real (otras pruebas listan a todos los usuarios)
-    clave = segurity_bm.encode_password("clave-mapa-123")
+    clave = security_bm.encode_password("clave-mapa-123")
     for nombre, rol in (("mapa_rol3", "3"), ("mapa_rol4", "4")):
         db.user.update_one({"name": nombre}, {"$set": {"name": nombre, "role": rol, "type": "user", "password": clave,
                                                         "date": "2026-11-28T00:00:00Z"}}, upsert=True)

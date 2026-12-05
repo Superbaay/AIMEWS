@@ -2,17 +2,18 @@
 // y de ../sesion_panel.js (sesión, pedir_api, enviar_json, fechas y utilidades de formulario)
 const rol_puede_eliminar = 'O5-1'; // DELETE /engineer_log/number exige verify_role_Depends_O5
 
-// Etiquetas de los campos del BaseModel engineer_log, en el orden en que se muestran
+// Etiquetas de los campos del BaseModel engineer_log, en el orden en que se muestran.
+// Tercer valor: nombre viejo mal escrito que aún traen los registros sin migrar (Library/migrar_campos.py)
 const campos_detalle = [
   ['problem', 'Problema'],
-  ['hipothesis', 'Hipótesis'],
+  ['hypothesis', 'Hipótesis', 'hipothesis'],
   ['solution', 'Solución'],
   ['result', 'Resultado'],
   ['next_steps', 'Siguientes pasos'],
   ['log', 'Registro'],
 ];
 
-// Igual que allowed_types y max_size de enginer_log_rt.py. La API vuelve a comprobarlo con los bytes reales,
+// Igual que allowed_types y max_size de engineer_log_rt.py. La API vuelve a comprobarlo con los bytes reales,
 // esto solo avisa antes de subir. archivo.type viene vacío si el navegador no reconoce la extensión
 const tipos_evidencia = ['image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/quicktime', 'application/pdf'];
 const tamano_maximo_evidencia = 200 * 1024 * 1024;
@@ -32,8 +33,9 @@ function validar_archivo(archivo) {
 }
 
 const sesion = leer_sesion();
+// Sin sesión (token vencido o borrado) se vuelve al login
 if (!sesion) {
-  // salir_del_panel();
+  salir_del_panel();
 } else {
   iniciar_bitacora();
 }
@@ -192,7 +194,7 @@ function iniciar_bitacora() {
       fila.querySelector('.tarjeta_registro_numero').textContent = formatear_numero(registro.number);
       fila.querySelector('.titulo_registro').textContent = registro.name;
       fila.querySelector('.tarjeta_registro_resumen').textContent = registro.problem;
-      fila.querySelector('.tarjeta_registro_meta').textContent = `${formatear_fecha(registro.date_creation)} · ${registro.onwer}`;
+      fila.querySelector('.tarjeta_registro_meta').textContent = `${formatear_fecha(registro.date_creation)} · ${registro.owner ?? registro.onwer}`;
       fila.querySelector('.tarjeta_registro_boton').addEventListener('click', () => mostrar_registro(registro));
       lista_registros.append(fila);
     });
@@ -211,16 +213,17 @@ function iniciar_bitacora() {
     detalle_numero.textContent = formatear_numero(registro.number);
     detalle_nombre.textContent = registro.name;
     const actualizado = registro.date_update ? ` · Actualizado ${formatear_fecha(registro.date_update)}` : '';
-    detalle_meta.textContent = `${registro.onwer} · ${formatear_fecha(registro.date_creation)}${actualizado}`;
+    detalle_meta.textContent = `${registro.owner ?? registro.onwer} · ${formatear_fecha(registro.date_creation)}${actualizado}`;
 
     detalle_campos.replaceChildren();
-    campos_detalle.forEach(([clave, etiqueta]) => {
-      if (!registro[clave]) return;
+    campos_detalle.forEach(([clave, etiqueta, clave_vieja]) => {
+      const texto = registro[clave] ?? (clave_vieja && registro[clave_vieja]);
+      if (!texto) return;
       const grupo = document.createElement('div');
       const titulo = document.createElement('dt');
       const valor = document.createElement('dd');
       titulo.textContent = etiqueta;
-      valor.textContent = registro[clave];
+      valor.textContent = texto;
       grupo.append(titulo, valor);
       detalle_campos.append(grupo);
     });
@@ -277,7 +280,7 @@ function iniciar_bitacora() {
     return url_blob;
   }
 
-  // archivo sigue el BaseModel media: filename, content_type, url_path, onwer
+  // archivo sigue el BaseModel media: filename, content_type, url_path, owner
   // indice es la posición en la galería: el visor recorre los archivos en ese mismo orden
   function crear_archivo_evidencia({ filename = 'archivo', content_type = '', url_path = '' }, indice) {
     const figura = document.createElement('figure');
@@ -440,7 +443,7 @@ function iniciar_bitacora() {
     const cuerpo = {
       ...datos,
       next_steps: datos.next_steps.trim() || null,
-      onwer: sesion.nombre,
+      owner: sesion.nombre,
       number: 0, // la API asigna el número consecutivo
       evidence: [],
       date_creation: new Date().toISOString(),

@@ -3,12 +3,15 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <!-- CSP (auditoría L4-14): solo scripts del propio sitio y conexiones a la API. frame-ancestors no se puede poner en un
+       meta: va como cabecera en servidor_sitio.py. 'unsafe-inline' en estilos por los style="--retraso:…" del HTML -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' blob: https://api.superbaay.dev wss://api.superbaay.dev http://127.0.0.1:8001 ws://127.0.0.1:8001 http://localhost:8001 ws://localhost:8001 https://tile.openstreetmap.org; media-src 'self' blob:; worker-src 'self' blob:; child-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'">
   <title>Mapa de prueba · SAMATI</title>
   <link rel="icon" href="data:,">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="../../styless.css?v=3">
-  <link rel="stylesheet" href="../styless.css?v=8">
+  <link rel="stylesheet" href="../../styless.css?v=4">
+  <link rel="stylesheet" href="../styless.css?v=10">
   <link rel="stylesheet" href="../../vendor/maplibre-gl@6.18.0/maplibre-gl.css">
   <link rel="stylesheet" href="../mapa_samati.css?v=1">
   <link rel="stylesheet" href="styless.css?v=1">
@@ -87,8 +90,8 @@
 
   <script src="../../vendor/pmtiles@4.5.0/pmtiles.js"></script>
   <script src="../../vendor/protomaps-basemaps@5.7.2/basemaps.js"></script>
-  <script src="../../main.js?v=7"></script>
-  <script src="../mapa_samati.js?v=2"></script>
-  <script src="main.js?v=1"></script>
+  <script src="../../main.js?v=9"></script>
+  <script src="../mapa_samati.js?v=3"></script>
+  <script src="main.js?v=2"></script>
 </body>
 </html>

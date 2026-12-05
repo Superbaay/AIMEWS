@@ -7,8 +7,9 @@ const patron_nombre_maquina = /^[A-Za-z0-9_.-]{3,32}$/;
 const largo_minimo_contrasena = 8;
 
 const sesion = leer_sesion();
+// Sin sesión (token vencido o borrado) se vuelve al login
 if (!sesion) {
-  // salir_del_panel();
+  salir_del_panel();
 } else {
   iniciar_maquinas();
 }
@@ -24,6 +25,10 @@ function iniciar_maquinas() {
   const campo_contrasena_nueva = document.getElementById('campo_contrasena_nueva');
   const campo_descripcion_nueva = document.getElementById('campo_descripcion_nueva');
   const mensaje_error_maquina = document.getElementById('mensaje_error_maquina');
+  const bloque_rotar_clave = document.getElementById('bloque_rotar_clave');
+  const campo_clave_rotar = document.getElementById('campo_clave_rotar');
+  const boton_rotar_clave = document.getElementById('boton_rotar_clave');
+  const nota_rotar = document.getElementById('nota_rotar');
   const mensaje_error_maquina_texto = document.getElementById('mensaje_error_maquina_texto');
   const boton_crear_maquina = document.getElementById('boton_crear_maquina');
   const vista_sin_seleccion = document.getElementById('vista_sin_seleccion');
@@ -65,6 +70,7 @@ function iniciar_maquinas() {
     return;
   }
   bloque_eliminar_maquina.hidden = !es_administrador;
+  bloque_rotar_clave.hidden = !es_administrador;     // PATCH update_machine_password: solo O5-1
 
   // ===== Utilidades =====
   // El número es fijo: no se reutiliza ni se renumera al borrar (db_bm.siguiente_numero en la API)
@@ -222,9 +228,11 @@ function iniciar_maquinas() {
       return;
     }
 
+    const password_actual = await pedir_password_confirmacion(`Confirma el alta de ${cuerpo.name}`);
+    if (!password_actual) return;
     await con_boton_ocupado(boton_crear_maquina, async () => {
       try {
-        await enviar_json('/machine_rt/new_machine_rt', 'POST', cuerpo);
+        await enviar_json('/machine_rt/new_machine_rt', 'POST', { ...cuerpo, password_actual });
         formulario_nueva_maquina.reset();
         await cargar_maquinas(cuerpo.name);
       } catch (error) {
@@ -251,6 +259,12 @@ function iniciar_maquinas() {
       return;
     }
 
+    // Cambiar el nombre cambia la identidad del dron (y corta sus tokens): la API pide la contraseña (R4A-02)
+    if (cuerpo.name !== maquina.name) {
+      const password_actual = await pedir_password_confirmacion(`Confirma el nombre nuevo de ${maquina.name}`);
+      if (!password_actual) return;
+      cuerpo.password_actual = password_actual;
+    }
     await con_boton_ocupado(boton_guardar_maquina, async () => {
       try {
         await enviar_json('/machine_rt/update_machine_rt', 'PATCH', cuerpo);
@@ -267,15 +281,44 @@ function iniciar_maquinas() {
     const maquina = maquina_seleccionada;
     if (!es_administrador) return;
     if (!window.confirm(`¿Eliminar ${maquina.name}? Su número no se volverá a usar.`)) return;
+    const password_actual = await pedir_password_confirmacion(`Confirma que eliminas ${maquina.name}`);
+    if (!password_actual) return;
 
     await con_boton_ocupado(boton_eliminar_maquina, async () => {
       try {
-        await enviar_json('/machine_rt/delete_machine_rt', 'DELETE', { number: maquina.number });
+        await enviar_json('/machine_rt/delete_machine_rt', 'DELETE', { number: maquina.number, password_actual });
         mostrar_inicio();
         await cargar_maquinas();
       } catch (error) {
         if (error.message === 'sesion_invalida') return;
         mostrar_resultado(nota_eliminar, error.message, true);
+      }
+    });
+  });
+
+  // Rotar la clave del dron (si se filtró, p. ej. viajó dentro de un .bin: auditoría L3-01). Sube su
+  // token_version: la conexión con la clave vieja se corta sola (R3A-01). El firmware necesita la nueva
+  boton_rotar_clave.addEventListener('click', async () => {
+    const maquina = maquina_seleccionada;
+    if (!es_administrador || !maquina) return;
+    const nueva = campo_clave_rotar.value;
+    if (nueva.length < largo_minimo_contrasena) {
+      campo_clave_rotar.classList.add('campo_entrada_invalido');
+      mostrar_resultado(nota_rotar, `La clave nueva debe tener al menos ${largo_minimo_contrasena} caracteres.`, true);
+      return;
+    }
+    campo_clave_rotar.classList.remove('campo_entrada_invalido');
+    const password_actual = await pedir_password_confirmacion(`Confirma la clave nueva de ${maquina.name}`);
+    if (!password_actual) return;
+    await con_boton_ocupado(boton_rotar_clave, async () => {
+      try {
+        await enviar_json('/machine_rt/update_machine_password', 'PATCH',
+          { number: maquina.number, password: nueva, password_actual });
+        campo_clave_rotar.value = '';
+        mostrar_resultado(nota_rotar, 'Clave cambiada. Graba la nueva en el dron (NVS cred) antes de volver a conectarlo.');
+      } catch (error) {
+        if (error.message === 'sesion_invalida') return;
+        mostrar_resultado(nota_rotar, error.message, true);
       }
     });
   });

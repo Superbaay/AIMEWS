@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 from pymongo import DESCENDING
 
-from Library import mapa_bm, segurity_bm
+from Library import mapa_bm, security_bm
 from Library.base_model_bm import coordinates
 from Library.db_bm import db, siguiente_numero
 
@@ -44,7 +44,7 @@ def plan_respuesta(plan: dict) -> dict:
 
 
 @router.post("/mission_plans", status_code=status.HTTP_201_CREATED)
-def create_mission_plan(plan: plan_nuevo, token: dict = Depends(segurity_bm.verify_role_Depends_4)):
+def create_mission_plan(plan: plan_nuevo, token: dict = Depends(security_bm.verify_role_Depends_4)):
     home = plan.home.model_dump()
     #altitude es opcional: si no vino, no se guarda
     waypoints = [punto.model_dump(exclude_none=True) for punto in plan.coordinates_list]
@@ -66,13 +66,13 @@ def create_mission_plan(plan: plan_nuevo, token: dict = Depends(segurity_bm.veri
 
 @router.get("/mission_plans")
 def list_mission_plans(limit: int = Query(100, ge=1, le=500),
-                       token: dict = Depends(segurity_bm.verify_role_Depends_3)):
+                       token: dict = Depends(security_bm.verify_role_Depends_3)):
     planes = db.mission_plans.find({}, sin_id).sort("number", DESCENDING).limit(limit)
     return [plan_respuesta(plan) for plan in planes]
 
 
 @router.get("/mission_plans/{number}")
-def get_mission_plan(number: int, token: dict = Depends(segurity_bm.verify_role_Depends_3)):
+def get_mission_plan(number: int, token: dict = Depends(security_bm.verify_role_Depends_3)):
     plan = db.mission_plans.find_one({"number": number}, sin_id)
     if plan is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Mission plan not found")
@@ -80,7 +80,7 @@ def get_mission_plan(number: int, token: dict = Depends(segurity_bm.verify_role_
 
 
 @router.delete("/mission_plans/{number}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_mission_plan(number: int, token: dict = Depends(segurity_bm.verify_role_Depends_4)):
+def delete_mission_plan(number: int, token: dict = Depends(security_bm.verify_role_Depends_4)):
     if db.mission_plans.delete_one({"number": number}).deleted_count == 0:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Mission plan not found")
     return Response(status_code=status.HTTP_204_NO_CONTENT)

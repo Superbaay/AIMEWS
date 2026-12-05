@@ -16,6 +16,7 @@ import ctypes
 import json
 import os
 import queue
+import re
 import shutil
 import socket
 import subprocess
@@ -54,8 +55,9 @@ colores = {
 }
 color_estado = {
     "activo": colores["ok"], "iniciando": colores["alerta"], "externo": colores["acento"],
-    "detenido": "#4a5a7a", "error": colores["error"],
+    "conflicto": colores["error"], "detenido": "#4a5a7a", "error": colores["error"],
 }
+codigos_externos = ("externo", "conflicto")
 
 
 def clasificar_evento(linea: str) -> str:
@@ -71,8 +73,32 @@ def clasificar_evento(linea: str) -> str:
         Sitio web:     '127.0.0.1 - - [16/Nov/2026 12:00:00] "GET / HTTP/1.1" 200 -'
         Túnel:         '2026-11-16T18:00:00Z ERR  error="..." connIndex=0'
     """
-    # TODO(human): clasificar la línea (por ahora todo sale en color normal)
-    return "info"
+    try:
+        texto = linea.strip()
+        if not texto:
+            return "info"
+        #cloudflared: '<fecha>Z ERR ...' / 'WRN' / 'INF'
+        nivel_tunel = re.match(r"^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+(ERR|WRN|INF|DBG)\b", texto)
+        if nivel_tunel:
+            nivel = nivel_tunel.group(1)
+            if nivel == "ERR":
+                return "error"
+            if nivel == "WRN":
+                return "aviso"
+            if "Registered tunnel connection" in texto or re.search(r"Connection \S+ registered", texto):
+                return "ok"
+            return "info"
+        if re.search(r"\b(ERROR|CRITICAL):", texto) or "Traceback" in texto or "Exception" in texto:
+            return "error"
+        if "WARNING:" in texto or re.search(r'"\s([45]\d\d)\b', texto):
+            return "aviso"
+        if "Application startup complete" in texto or "Uvicorn running" in texto:
+            return "ok"
+        if "WebSocket" in texto or "/ws" in texto or "connection open" in texto or "connection closed" in texto:
+            return "ws"
+        return "info"
+    except Exception:       #nunca lanza: una línea rara sale en color normal
+        return "info"
 
 
 #--------------------------------------------------------------------------- utilidades de procesos
@@ -105,11 +131,8 @@ def arbol(proceso: psutil.Process) -> set[int]:
         return {proceso.pid}
 
 
-def terminar_arbol(pid: int, espera: float = 4.0):
-    try:
-        padre = psutil.Process(pid)
-    except psutil.NoSuchProcess:
-        return
+def terminar_arbol(padre: psutil.Process, espera: float = 4.0):
+    """Termina un proceso YA validado (PID + hora de inicio + línea de comandos) y sus hijos."""
     procesos = [padre]
     try:
         procesos += padre.children(recursive=True)
@@ -141,14 +164,66 @@ def rotar_log(ruta: Path):
         pass    #no existe o algún proceso externo lo tiene abierto: se sigue anexando
 
 
+def registrar_error(tipo, valor, rastro):
+    """Con pythonw no hay consola: los errores (de la ventana y de los hilos) van a un log (L8-16)."""
+    import traceback
+    try:
+        carpeta_logs.mkdir(exist_ok=True)
+        with open(carpeta_logs / "lanzador_errores.log", "a", encoding="utf-8") as archivo:
+            archivo.write(f"\n{datetime.now():%d/%m/%Y %H:%M:%S} ({threading.current_thread().name})\n")
+            traceback.print_exception(tipo, valor, rastro, file=archivo)
+    except OSError:
+        pass
+
+
+threading.excepthook = lambda a: registrar_error(a.exc_type, a.exc_value, a.exc_traceback)
+
+
+def escribir_atomico(ruta: Path, texto: str):
+    """Escribe en un .tmp propio y lo renombra: nunca queda un .pid a medias (L8-08)."""
+    temporal = ruta.with_name(f"{ruta.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    temporal.write_text(texto, encoding="utf-8")
+    os.replace(temporal, ruta)
+
+
+def tiene_marcas(cmdline: list[str], marcas) -> bool:
+    """True si cada marca es un argumento (o un trozo de un argumento, para rutas) de la línea."""
+    return all(any(m == arg or m in arg for arg in cmdline) for m in marcas)
+
+
 #--------------------------------------------------------------------------- servicios
+
+class proceso_externo:
+    """Un proceso que el lanzador no inició pero reconoce: PID, hora de inicio y línea de comandos.
+    Antes de cerrarlo se vuelve a comprobar todo (el PID pudo reutilizarse, L8-11)."""
+
+    def __init__(self, pid: int, cmdline: list[str] | None = None):
+        proceso = psutil.Process(pid)
+        self.pid = pid
+        self.nombre = proceso.name()
+        self.creado = proceso.create_time()
+        self.cmdline = list(cmdline) if cmdline is not None else proceso.cmdline()
+
+    def texto(self, largo: int = 160) -> str:
+        linea = " ".join(self.cmdline)
+        return linea if len(linea) <= largo else linea[:largo - 1] + "…"
+
+    def validado(self) -> psutil.Process | None:
+        try:
+            proceso = psutil.Process(self.pid)
+            if abs(proceso.create_time() - self.creado) < 1.0 and proceso.cmdline() == self.cmdline:
+                return proceso
+        except psutil.Error:
+            pass
+        return None
+
 
 class servicio_proceso:
     """Servicio que el lanzador arranca como proceso hijo (API, sitio, túnel)."""
 
     texto_iniciando = "Iniciando…"
 
-    def __init__(self, clave, nombre, detalle, comando, cwd, puerto=None, url=None, marca=None):
+    def __init__(self, clave, nombre, detalle, comando, cwd, puerto=None, url=None, marca=None, marcas=()):
         self.clave = clave
         self.nombre = nombre
         self.detalle = detalle
@@ -157,13 +232,28 @@ class servicio_proceso:
         self.puerto = puerto
         self.url = url
         self.marca = marca  #texto de la línea de comandos que identifica al proceso si no tiene puerto
+        self.marcas = tuple(marcas) or ((marca,) if marca else ())   #para cerrar un externo (L8-11)
         self.log = carpeta_logs / f"{clave}.log"
         self.archivo_pid = carpeta_logs / f"{clave}.pid"
         self.popen = None
-        self.pid_externo = None
-        self.programa_externo = ""
+        self.externo: proceso_externo | None = None
         self.estado = ("detenido", "Detenido")
         self.ocupado = False
+        self.candado = threading.Lock()     #iniciar/detener, uno a la vez (L8-08)
+
+    @property
+    def pid_externo(self):
+        return self.externo.pid if self.externo else None
+
+    @property
+    def programa_externo(self) -> str:
+        return self.externo.nombre if self.externo else ""
+
+    def externo_cerrable(self) -> bool:
+        """Solo se cierra un python/uvicorn/cloudflared cuya línea de comandos es la de este servicio."""
+        e = self.externo
+        return bool(e and e.nombre.lower() in programas_cerrables and self.marcas
+                    and tiene_marcas(e.cmdline, self.marcas))
 
     def proceso_propio(self) -> psutil.Process | None:
         """El proceso que inició el lanzador (en esta sesión o en una anterior), si sigue vivo."""
@@ -173,7 +263,7 @@ class servicio_proceso:
             #Se compara la hora de creación para no confundirlo con otro proceso que reutilice el PID
             if abs(proceso.create_time() - datos["creado"]) < 1.0:
                 return proceso
-        except (OSError, ValueError, KeyError, psutil.Error):
+        except (OSError, ValueError, KeyError, TypeError, psutil.Error):
             pass
         return None
 
@@ -188,57 +278,115 @@ class servicio_proceso:
     def listo(self, propio, escuchando) -> bool:
         return self.puerto is None or escuchando.get(self.puerto) in arbol(propio)
 
+    def estado_externo(self):
+        programa = self.programa_externo.removesuffix(".exe")
+        return ("externo", f"Fuera del lanzador · {programa} (PID {self.pid_externo})")
+
     def calcular_estado(self, escuchando, cloudflareds):
         propio = self.proceso_propio()
         if propio:
-            self.pid_externo = None
+            self.externo = None
             if self.listo(propio, escuchando):
                 self.estado = ("activo", f"Activo · PID {propio.pid}")
             else:
                 self.estado = ("iniciando", self.texto_iniciando)
             return
-        self.pid_externo = self.buscar_externo(escuchando, cloudflareds)
-        if self.pid_externo:
+        pid = self.buscar_externo(escuchando, cloudflareds)
+        externo = None
+        if pid:
             try:
-                self.programa_externo = psutil.Process(self.pid_externo).name()
+                externo = proceso_externo(pid)
             except psutil.Error:
-                self.programa_externo = "?"
-            programa = self.programa_externo.removesuffix(".exe")
-            self.estado = ("externo", f"Fuera del lanzador · {programa} (PID {self.pid_externo})")
+                externo = None
+        self.externo = externo
+        if externo:
+            self.estado = self.estado_externo()
         elif self.popen is not None and self.popen.poll() is not None:
             self.estado = ("error", f"Se detuvo (código {self.popen.returncode}) · mira sus eventos")
         else:
             self.estado = ("detenido", "Detenido")
 
+    def ocupado_por_otro(self) -> str | None:
+        if self.puerto is not None:
+            escuchando = pids_escuchando()
+            if self.puerto in escuchando:
+                return f"el puerto {self.puerto} ya está en uso (PID {escuchando[self.puerto]})"
+        elif self.marca:
+            for pid, linea in procesos_cloudflared():
+                if self.marca in linea:
+                    return f"ya corre fuera del lanzador (PID {pid})"
+        return None
+
     def iniciar(self):
-        if self.proceso_propio():
-            return
-        carpeta_logs.mkdir(exist_ok=True)
-        rotar_log(self.log)
-        entorno = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
-        with open(self.log, "ab") as salida:
-            marca = f"──── Iniciado desde el lanzador {datetime.now():%d/%m/%Y %H:%M:%S} ────\n"
-            salida.write(marca.encode("utf-8"))
-            salida.flush()
-            self.popen = subprocess.Popen(self.comando, cwd=self.cwd, stdin=subprocess.DEVNULL,
-                                          stdout=salida, stderr=subprocess.STDOUT,
-                                          env=entorno, creationflags=banderas_proceso)
-        proceso = psutil.Process(self.popen.pid)
-        self.archivo_pid.write_text(json.dumps({"pid": proceso.pid, "creado": proceso.create_time()}))
+        with self.candado:          #dos clics o "Iniciar todo" + un clic: un solo lanzamiento
+            if self.proceso_propio():
+                return
+            otro = self.ocupado_por_otro()
+            if otro:
+                raise RuntimeError(f"No se inició {self.nombre}: {otro}.")
+            carpeta_logs.mkdir(exist_ok=True)
+            rotar_log(self.log)
+            entorno = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+            with open(self.log, "ab") as salida:
+                marca = f"──── Iniciado desde el lanzador {datetime.now():%d/%m/%Y %H:%M:%S} ────\n"
+                salida.write(marca.encode("utf-8"))
+                salida.flush()
+                self.popen = subprocess.Popen(self.comando, cwd=self.cwd, stdin=subprocess.DEVNULL,
+                                              stdout=salida, stderr=subprocess.STDOUT,
+                                              env=entorno, creationflags=banderas_proceso)
+            try:
+                proceso = psutil.Process(self.popen.pid)
+                creado = proceso.create_time()
+            except psutil.NoSuchProcess:
+                raise RuntimeError(f"{self.nombre} se cerró al arrancar (código {self.popen.poll()}). "
+                                   f"Mira sus eventos en {self.log}.") from None
+            escribir_atomico(self.archivo_pid, json.dumps({"pid": proceso.pid, "creado": creado}))
 
     def detener(self):
-        propio = self.proceso_propio()
-        pid = propio.pid if propio else self.pid_externo
-        if not propio and self.programa_externo.lower() not in programas_cerrables:
-            pid = None  #un programa ajeno (VS Code…) nunca se cierra desde aquí
-        if pid:
-            terminar_arbol(pid)
-        self.popen = None   #detenerlo a mano no es un error
-        self.archivo_pid.unlink(missing_ok=True)
+        with self.candado:
+            objetivo = self.proceso_propio()
+            if objetivo is None and self.externo is not None and self.externo_cerrable():
+                objetivo = self.externo.validado()     #None si el PID ya es de otro proceso
+            if objetivo is not None:
+                terminar_arbol(objetivo)
+            self.popen = None   #detenerlo a mano no es un error
+            self.archivo_pid.unlink(missing_ok=True)
+
+
+class servicio_api(servicio_proceso):
+    """La API real (base SAMATI) en el 8001, que el túnel publica como api.superbaay.dev. Si en el
+    8001 corre una API con OTRA base (p. ej. la de prueba del simulador, SAMATI_sim_e2e) es un
+    conflicto: el túnel la expondría a internet, así que no se inicia ni se mantiene el túnel (L8-01)."""
+
+    base_real = "SAMATI"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.base_externa = None
+
+    def estado_externo(self):
+        try:
+            self.base_externa = psutil.Process(self.pid_externo).environ().get("SAMATI_DB_NOMBRE", self.base_real)
+        except psutil.Error:
+            self.base_externa = None
+        pid = self.pid_externo
+        if self.base_externa == self.base_real:
+            return ("externo", f"Fuera del lanzador · {self.programa_externo.removesuffix('.exe')} (PID {pid})")
+        if self.base_externa is None:
+            return ("conflicto", f"API de base desconocida en :8001 (PID {pid}) · túnel bloqueado")
+        return ("conflicto", f"API con base {self.base_externa} en :8001 · túnel bloqueado")
+
+    def api_segura(self) -> bool:
+        """True si lo que escucha en el 8001 es la API con la base real (o no hay nada)."""
+        return self.estado[0] != "conflicto"
 
 
 class servicio_tunel(servicio_proceso):
     texto_iniciando = "Conectando con Cloudflare…"
+
+    def __init__(self, *args, api: servicio_api | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.api = api
 
     def listo(self, propio, escuchando) -> bool:
         try:
@@ -246,6 +394,15 @@ class servicio_tunel(servicio_proceso):
                 return r.status == 200
         except OSError:
             return False
+
+    def iniciar(self):
+        if self.api is not None:
+            self.api.calcular_estado(pids_escuchando(), [])
+            if not self.api.api_segura():
+                raise RuntimeError("No se abre el túnel: en el puerto 8001 hay una API que no usa la base "
+                                   f"SAMATI ({self.api.base_externa or 'desconocida'}, PID {self.api.pid_externo}). "
+                                   "El túnel la publicaría en api.superbaay.dev. Ciérrala primero.")
+        super().iniciar()
 
 
 class servicio_mongo:
@@ -297,6 +454,15 @@ class seguidor_log(threading.Thread):
         self.cola = cola
 
     def run(self):
+        """Nunca muere en silencio: un error inesperado se registra y la lectura vuelve a empezar."""
+        while True:
+            try:
+                self.seguir()
+            except Exception as error:
+                registrar_error(type(error), error, error.__traceback__)
+                time.sleep(2.0)
+
+    def seguir(self):
         posicion = None
         resto = b""
         descartar_primera = False
@@ -347,23 +513,27 @@ class lanzador(tk.Tk):
         self.cola = queue.Queue()
         self.cerrando = False
         api = raiz / "API"
-        self.servicios = [
-            servicio_mongo(),
-            servicio_proceso("api", "API", "FastAPI · uvicorn · 127.0.0.1:8001",
+        servicio_de_api = servicio_api("api", "API", "FastAPI · uvicorn · 127.0.0.1:8001",
                              #--ws websockets-sansio: con la implementación "legacy" (la de por defecto)
                              #cada máquina que se desconecta de golpe (placa reiniciada, WiFi caído)
                              #dejaba en el log un ERROR "keepalive ping timeout" con traceback
                              [python_consola, "-m", "uvicorn", "main:app", "--host", "127.0.0.1",
                               "--port", "8001", "--ws", "websockets-sansio",
                               "--log-config", str(carpeta_lanzador / "uvicorn_log.json")],
-                             cwd=api, puerto=8001, url="http://127.0.0.1:8001/docs"),
+                             cwd=api, puerto=8001, url="http://127.0.0.1:8001/docs",
+                             marcas=("uvicorn", "main:app", "8001"))
+        self.servicios = [
+            servicio_mongo(),
+            servicio_de_api,
             servicio_proceso("sitio", "Sitio web", "servidor_sitio.py · sitio_web · 127.0.0.1:5500",
                              [python_consola, "-u", str(raiz / "servidor_sitio.py"), str(raiz / "sitio_web"), "5500"],
-                             cwd=raiz, puerto=5500, url="http://127.0.0.1:5500"),
+                             cwd=raiz, puerto=5500, url="http://127.0.0.1:5500",
+                             marcas=("servidor_sitio.py", "5500")),
             servicio_tunel("tunel", "Túnel de Cloudflare", "cloudflared · samati_web.yml · api.superbaay.dev",
                            [cloudflared_exe, "tunnel", "--config", str(config_tunel),
                             "--metrics", f"127.0.0.1:{puerto_metricas_tunel}", "run"],
-                           cwd=raiz, url="https://api.superbaay.dev", marca="samati_web.yml"),
+                           cwd=raiz, url="https://api.superbaay.dev", marca="samati_web.yml",
+                           api=servicio_de_api),
         ]
         self.por_clave = {s.clave: s for s in self.servicios}
 
@@ -382,11 +552,7 @@ class lanzador(tk.Tk):
 
     def report_callback_exception(self, tipo, valor, rastro):
         """Con pythonw no hay consola: los errores de la ventana se guardan en un log."""
-        import traceback
-        carpeta_logs.mkdir(exist_ok=True)
-        with open(carpeta_logs / "lanzador_errores.log", "a", encoding="utf-8") as archivo:
-            archivo.write(f"\n{datetime.now():%d/%m/%Y %H:%M:%S}\n")
-            traceback.print_exception(tipo, valor, rastro, file=archivo)
+        registrar_error(tipo, valor, rastro)
 
     #---------------------------------------------------------------- construcción
     def crear_estilos(self):
@@ -518,7 +684,22 @@ class lanzador(tk.Tk):
                     s.calcular_estado(escuchando, cloudflareds)
                 except Exception as error:     #un fallo raro de un servicio no apaga la vigilancia
                     s.estado = ("error", str(error)[:60])
+                    registrar_error(type(error), error, error.__traceback__)
+            self.cerrar_tunel_si_api_ajena()
             time.sleep(1.0)
+
+    def cerrar_tunel_si_api_ajena(self):
+        """L8-01: si en el 8001 aparece una API con otra base (la de prueba del simulador), el túnel
+        propio se detiene: si no, api.superbaay.dev mandaría el tráfico público a esa API."""
+        api, tunel = self.por_clave["api"], self.por_clave["tunel"]
+        if api.api_segura() or tunel.ocupado or tunel.proceso_propio() is None:
+            return
+        try:
+            tunel.detener()
+        except Exception as error:
+            registrar_error(type(error), error, error.__traceback__)
+        self.cola.put(("_error", f"Se detuvo el túnel: en el puerto 8001 hay una API con la base "
+                                 f"«{api.base_externa or '?'}» (PID {api.pid_externo}), no la real."))
 
     def refrescar(self):
         for s in self.servicios:
@@ -529,17 +710,18 @@ class lanzador(tk.Tk):
             if s.ocupado:
                 fila["boton"].configure(text="Espera…", state="disabled")
             else:
-                etiqueta = {"activo": "Detener", "iniciando": "Detener", "externo": "Reiniciar aquí"}.get(codigo, "Iniciar")
-                if codigo == "externo" and getattr(s, "programa_externo", "").lower() not in programas_cerrables:
-                    etiqueta = "Puerto ocupado"
+                etiqueta = {"activo": "Detener", "iniciando": "Detener"}.get(codigo, "Iniciar")
+                if codigo in codigos_externos:
+                    cerrable = s.externo_cerrable() if hasattr(s, "externo_cerrable") else False
+                    etiqueta = "Reiniciar aquí" if cerrable else "Puerto ocupado"
                 fila["boton"].configure(text=etiqueta, state="normal",
                                         style="TButton" if etiqueta != "Iniciar" else "Acento.TButton")
             fila["enlace"].configure(state="normal" if codigo in ("activo", "externo") else "disabled")
             if s.clave in self.avisos:
                 aviso, primero = self.avisos[s.clave]
-                if codigo == "externo" and not aviso.winfo_manager():
+                if codigo in codigos_externos and not aviso.winfo_manager():
                     aviso.pack(side="top", fill="x", before=primero)
-                elif codigo != "externo" and aviso.winfo_manager():
+                elif codigo not in codigos_externos and aviso.winfo_manager():
                     aviso.pack_forget()
         self.volcar_eventos()
         self.after(250, self.refrescar)
@@ -585,32 +767,46 @@ class lanzador(tk.Tk):
         texto.configure(state="disabled")
 
     #---------------------------------------------------------------- acciones
-    def en_hilo(self, servicio, trabajo):
+    def en_hilo(self, servicios, trabajo) -> bool:
+        """Corre trabajo en un hilo con los servicios marcados "ocupado" DESDE el hilo de Tk, antes
+        de arrancar el hilo: un segundo clic no lanza otro trabajo (L8-08). False si alguno ya
+        estaba ocupado (no se hace nada)."""
+        servicios = servicios if isinstance(servicios, (list, tuple)) else [servicios]
+        if any(s.ocupado for s in servicios):
+            return False
+        for s in servicios:
+            s.ocupado = True
+
         def correr():
-            servicio.ocupado = True
             try:
                 trabajo()
             except Exception as error:
-                self.cola.put(("_error", f"{servicio.nombre}: {error}"))
+                self.cola.put(("_error", f"{servicios[0].nombre}: {error}"))
             finally:
-                servicio.ocupado = False
+                for s in servicios:
+                    s.ocupado = False
         threading.Thread(target=correr, daemon=True).start()
+        return True
 
     def accion(self, s):
+        if s.ocupado:
+            return
         codigo = s.estado[0]
-        if codigo == "externo" and s.programa_externo.lower() not in programas_cerrables:
-            #p. ej. Live Server de VS Code en :5500: cerrarlo desde aquí tumbaría VS Code
+        if codigo in codigos_externos and not s.externo_cerrable():
+            #p. ej. Live Server de VS Code en :5500, o la API de prueba del simulador: no se cierra desde aquí
+            e = s.externo
             messagebox.showinfo(
                 "Puerto ocupado",
-                f"El puerto de {s.nombre} lo está usando {s.programa_externo} (PID {s.pid_externo}), "
-                "que no es parte del proyecto.\n\nCiérralo desde ese programa (en VS Code: botón "
-                "«Port : 5500» de la barra inferior para parar Live Server) y luego pulsa «Iniciar».",
+                f"{s.nombre} no puede usar su puerto: lo tiene {e.nombre if e else '?'} (PID {e.pid if e else '?'}), "
+                f"que no es este servicio:\n\n{e.texto() if e else ''}\n\nCiérralo desde ese programa "
+                "y luego pulsa «Iniciar».",
                 parent=self)
             return
-        if codigo == "externo":
+        if codigo in codigos_externos:
+            e = s.externo
             if not messagebox.askyesno(
                     "Reiniciar desde el lanzador",
-                    f"{s.nombre} se inició fuera del lanzador (PID {s.pid_externo}).\n\n"
+                    f"{s.nombre} se inició fuera del lanzador:\n\nPID {e.pid} · {e.nombre}\n{e.texto()}\n\n"
                     "Se va a cerrar ese proceso y abrir uno nuevo desde aquí para poder ver sus eventos. ¿Continuar?",
                     parent=self):
                 return
@@ -635,22 +831,31 @@ class lanzador(tk.Tk):
                     time.sleep(0.5)
             for clave in ("api", "sitio", "tunel"):
                 s = self.por_clave[clave]
+                if clave == "tunel" and not self.por_clave["api"].api_segura():
+                    raise RuntimeError("No se abrió el túnel: en el 8001 hay una API que no usa la base SAMATI "
+                                       "(¿la de prueba del simulador?). Ciérrala primero.")
                 if s.estado[0] in ("detenido", "error"):
                     s.iniciar()
-        self.en_hilo(self.por_clave["db"], trabajo)
+        self.en_hilo([self.por_clave[c] for c in ("db", "api", "sitio", "tunel")], trabajo)
 
     def detener_todo(self):
         objetivos = []
         for clave in ("tunel", "sitio", "api"):
             s = self.por_clave[clave]
             codigo = s.estado[0]
-            if codigo in ("activo", "iniciando") or (
-                    codigo == "externo" and s.programa_externo.lower() in programas_cerrables):
+            if codigo in ("activo", "iniciando") or (codigo == "externo" and s.externo_cerrable()):
                 objetivos.append(s)
         if not objetivos:
             return
-        nombres = ", ".join(s.nombre for s in objetivos)
-        if not messagebox.askyesno("Detener todo", f"Se detendrán: {nombres}.\n\n"
+        lineas = []
+        for s in objetivos:
+            propio = s.proceso_propio()
+            if propio:
+                lineas.append(f"• {s.nombre}: PID {propio.pid} (iniciado aquí)")
+            elif s.externo:
+                lineas.append(f"• {s.nombre}: PID {s.externo.pid} · {s.externo.texto(110)}")
+        nombres = "\n".join(lineas)
+        if not messagebox.askyesno("Detener todo", f"Se detendrán:\n{nombres}\n\n"
                                    "La base de datos se deja encendida (es un servicio de Windows que "
                                    "arranca con el equipo; se detiene con su propio botón).", parent=self):
             return

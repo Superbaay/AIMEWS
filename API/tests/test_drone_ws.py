@@ -12,7 +12,7 @@ import pytest
 from starlette.websockets import WebSocketDisconnect
 
 from conftest import nombre_maquina, nombre_maquina_2, nombre_panel, token_usuario
-from Library import segurity_bm
+from Library import security_bm
 from Routers_BM import drone_ws_rt
 
 acciones_panel = {
@@ -24,12 +24,32 @@ acciones_panel = {
     "probar_motor", "calibrar_esc", "empuje_guardar", "empuje_leer",
 }
 pid_ejemplo = {eje: {"kp": 1.2, "ki": 0.05, "kd": 0.3} for eje in ("alabeo", "cabeceo", "guinada", "altitud")}
-mision_ejemplo = {
-    "tipo": "inundado",
-    "coordinates_list": [{"latitude": 19.43, "longitude": -99.13, "altitude": 12.5},
-                         {"latitude": 19.4301, "longitude": -99.1302}],
-    "demostracion": True,
-}
+#Contrato "Geocerca en iniciar_mision" (docs/mapa/contratos_mapa.md): sin plan_number solo se acepta
+#el modo banco {"demostracion": true} sin coordinates_list. Los planes de verdad: ver preparar_plan()
+mision_ejemplo = {"tipo": "inundado", "demostracion": True}
+home_ejemplo = {"latitude": 21.16, "longitude": -86.85}
+waypoints_ejemplo = [{"latitude": 21.16, "longitude": -86.85, "altitude": 12.0},
+                     {"latitude": 21.1601, "longitude": -86.8502},
+                     {"latitude": 21.1602, "longitude": -86.8504}]
+
+
+def telemetria_con_fix(latitude=home_ejemplo["latitude"], longitude=home_ejemplo["longitude"], fix=True):
+    return {"tipo": "telemetria", "datos": {"gps": {"latitude": latitude, "longitude": longitude,
+                                                    "fix": fix, "fix_type": 3, "satellites": 8}}}
+
+
+def preparar_plan(cliente, dron, nombre=nombre_maquina, home=home_ejemplo, puntos=waypoints_ejemplo,
+                  posicion=None):
+    """Guarda un plan por POST /mission_plans y hace que el dron reporte fix GPS en posicion (por
+    defecto, el home). Devuelve el número del plan para mandarlo como mision.plan_number."""
+    respuesta = cliente.post("/mission_plans", headers={"Authorization": f"Bearer {token_usuario()}"},
+                             json={"nombre": "plan de prueba", "home": home, "coordinates_list": puntos})
+    assert respuesta.status_code == 201, respuesta.text
+    #Se compara el objeto, no last_telemetry_t: en Windows time.monotonic() avanza de a ~16 ms
+    antes = drone_ws_rt.manager.drones[nombre].last_telemetry
+    dron.send_json(telemetria_con_fix(**(posicion or home)))
+    esperar(lambda: drone_ws_rt.manager.drones[nombre].last_telemetry is not antes)
+    return respuesta.json()["number"]
 ejes_ejemplo = {"potencia": 0.5, "guinada": -0.25, "cabeceo": 1, "alabeo": -1.0}
 
 
@@ -83,12 +103,12 @@ def comando(ws, action, **campos):
 # Configuración por variables de entorno (§7.4)
 # ---------------------------------------------------------------------------
 def test_clave_y_base_de_prueba(db):
-    clave_real = Path(segurity_bm.__file__).resolve().parent.parent / "secret_key.txt"
-    assert segurity_bm.ruta_secret_key == Path(os.environ["SAMATI_SECRET_KEY_FILE"])
-    assert segurity_bm.ruta_secret_key.resolve() != clave_real
+    clave_real = Path(security_bm.__file__).resolve().parent.parent / "secret_key.txt"
+    assert security_bm.ruta_secret_key == Path(os.environ["SAMATI_SECRET_KEY_FILE"])
+    assert security_bm.ruta_secret_key.resolve() != clave_real
     assert db.name == os.environ["SAMATI_DB_NOMBRE"] != "SAMATI"
     if os.name == "posix":
-        assert segurity_bm.ruta_secret_key.stat().st_mode & 0o077 == 0, "la clave debe ser 0600"
+        assert security_bm.ruta_secret_key.stat().st_mode & 0o077 == 0, "la clave debe ser 0600"
 
 
 def test_listas_de_la_api():
@@ -128,7 +148,9 @@ def test_dron_maquina_borrada(cliente):
     token = token_usuario(nombre="no_existe", rol="4", tipo="machine")
     with cliente.websocket_connect("/ws/machine") as ws:
         ws.send_json({"token": token})
-        assert ws.receive_json() == {"tipo": "error", "message": "Machine not found"}
+        # ws_bm.receive_token valida el token contra la máquina guardada (token_version, auditoría L1-08):
+        # una máquina borrada ya no tiene token vigente -> "Unauthorized" (sin revelar si existe).
+        assert ws.receive_json() == {"tipo": "error", "message": "Unauthorized"}
 
 
 def test_panel_rol_insuficiente(cliente):
@@ -154,7 +176,6 @@ def test_reenvio_acciones_simples(cliente, token_maquina, token_panel, accion):
 @pytest.mark.parametrize("accion, campos", [
     ("modo", {"modo": "altitud"}),
     ("pid", {"pid": pid_ejemplo}),
-    ("iniciar_mision", {"mision": mision_ejemplo}),
     ("probar_motor", {"motor": 2, "us": 1200}),
     ("calibrar_esc", {"paso": "max"}),
     ("empuje_guardar", {"tabla_empuje": [[100.0 * (i + 1) for i in range(8)] for _ in range(4)]}),
@@ -170,12 +191,31 @@ def test_reenvio_acciones_con_campos(cliente, token_maquina, token_panel, accion
 
 
 def test_mision_sin_campos_extra(cliente, token_maquina, token_panel):
-    """Solo se copian tipo, coordinates_list y demostracion (y lat/lon/alt de cada punto)."""
-    mision = {"tipo": "seco", "coordinates_list": [{"latitude": 1, "longitude": 2, "extra": 3}], "x": 1}
+    """La misión que llega al dron la arma la API: del panel solo se toman plan_number y tipo.
+    Antes (contrato viejo) se reenviaba el coordinates_list del panel; ahora sale del plan guardado."""
     with conectar_dron(cliente, token_maquina) as dron, conectar_panel(cliente, token_panel) as panel:
-        comando(panel, "iniciar_mision", mision=mision)
-        assert dron.receive_json()["mision"] == {"tipo": "seco",
-                                                 "coordinates_list": [{"latitude": 1, "longitude": 2}]}
+        plan = preparar_plan(cliente, dron)
+        mision = {"plan_number": plan, "tipo": "seco", "x": 1,
+                  "coordinates_list": [{"latitude": 1, "longitude": 2, "extra": 3}]}
+        assert comando(panel, "iniciar_mision", otro="x", mision=mision)["api_response"] == \
+            {"message": "Enviado a 1 dron(es)"}
+        recibido = dron.receive_json()
+        assert set(recibido) == {"tipo", "action", "from", "mision"}
+        assert recibido["mision"] == {"mission_number": recibido["mision"]["mission_number"],
+                                      "plan_number": plan, "tipo": "seco", "home": home_ejemplo,
+                                      "geocerca_m": 8000, "altura_max_m": 122,
+                                      "coordinates_list": waypoints_ejemplo}
+
+
+def test_mision_demostracion_se_reenvia(cliente, token_maquina, token_panel):
+    with conectar_dron(cliente, token_maquina) as dron, conectar_panel(cliente, token_panel) as panel:
+        respuesta = comando(panel, "iniciar_mision", mision=mision_ejemplo)
+        assert respuesta["api_response"] == {"message": "Enviado a 1 dron(es)"}
+        texto = dron.receive_text()
+        assert texto.startswith('{"tipo": "comando"')
+        mision = json.loads(texto)["mision"]
+        assert mision == {"mission_number": mision["mission_number"], "tipo": "inundado",
+                          "demostracion": True, "geocerca_m": 8000, "altura_max_m": 122}
 
 
 @pytest.mark.parametrize("accion, campos", [
@@ -305,7 +345,11 @@ def test_firmware_real_sigue_funcionando(cliente, token_maquina, token_panel):
 
 
 def test_reconexion_gana_la_nueva(cliente, token_maquina, token_panel):
+    """Contrato nuevo (auditoría L2-08): solo gana la nueva si la vieja lleva alive_s callada
+    (WiFi caído sin cierre). Si la vieja sigue viva, se rechaza la nueva: ver
+    tests/test_auditoria_ws_misiones.py::test_L2_08_segunda_conexion_no_expulsa_al_vivo."""
     with conectar_dron(cliente, token_maquina) as viejo:
+        drone_ws_rt.manager.drones[nombre_maquina].last_rx -= drone_ws_rt.alive_s + 1
         with conectar_dron(cliente, token_maquina) as nuevo:
             with pytest.raises(WebSocketDisconnect) as cierre:
                 viejo.receive_json()

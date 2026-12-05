@@ -11,6 +11,9 @@ const es_sitio_local = ['localhost', '127.0.0.1'].includes(location.hostname);
 const api_url = es_sitio_local ? 'http://127.0.0.1:8001' : 'https://api.superbaay.dev';
 const clave_token = 'samati_token';
 const duracion_sesion_s = 24 * 60 * 60; // el JWT de la API dura 24 h
+// La cookie de respaldo solo viaja a las páginas del panel (antes Path=/ la mandaba también al login y a los recursos).
+// Se calcula desde este archivo para que funcione aunque el sitio viva en una subcarpeta
+const ruta_cookie_sesion = new URL('panel_control/', document.currentScript?.src || location.href).pathname;
 
 // ===== Sesión guardada =====
 // Algunos navegadores de teléfono bloquean localStorage (ajustes de privacidad o el navegador interno de otras apps).
@@ -26,9 +29,44 @@ function leer_cookie(nombre) {
   }
 }
 
-function escribir_cookie(nombre, valor, segundos) {
+function escribir_cookie(nombre, valor, segundos, ruta = ruta_cookie_sesion) {
   const seguro = location.protocol === 'https:' ? '; Secure' : '';
-  document.cookie = `${nombre}=${encodeURIComponent(valor)}; Max-Age=${segundos}; Path=/; SameSite=Strict${seguro}`;
+  document.cookie = `${nombre}=${encodeURIComponent(valor)}; Max-Age=${segundos}; Path=${ruta}; SameSite=Strict${seguro}`;
+}
+
+// ¿Este navegador puede guardar la sesión en alguna parte? Se prueba de verdad (escribir y leer), no se supone
+function almacen_sesion_disponible() {
+  const clave_prueba = 'samati_prueba_almacen';
+  for (const nombre of almacenes_sesion) {
+    try {
+      window[nombre].setItem(clave_prueba, '1');
+      const funciona = window[nombre].getItem(clave_prueba) === '1';
+      window[nombre].removeItem(clave_prueba);
+      if (funciona) return true;
+    } catch (error) { /* bloqueado */ }
+  }
+  try {
+    escribir_cookie(clave_prueba, '1', 10, '/');
+    const funciona = leer_cookie(clave_prueba) === '1';
+    escribir_cookie(clave_prueba, '', 0, '/');
+    return funciona;
+  } catch (error) {
+    return false;
+  }
+}
+
+// Un #sesion= solo se acepta si (1) este navegador de verdad no puede guardar la sesión (es el único caso para el que
+// existe el fragmento) y (2) se llegó desde una página de este mismo sitio. Sin esto, un enlace como
+// .../panel_control/index.html#sesion=<token de otra persona> iniciaba sesión con esa cuenta sin que lo notaras
+// (login CSRF): la bitácora, la evidencia o las rutas que guardaras quedaban a nombre del otro
+function aceptar_fragmento_sesion({ referrer, origen, almacen_disponible }) {
+  if (almacen_disponible) return false;
+  if (!referrer) return false;
+  try {
+    return new URL(referrer).origin === origen;
+  } catch (error) {
+    return false;
+  }
 }
 
 // Por qué falló cada opción la última vez (se muestra en el error del login para diagnosticar en el teléfono)
@@ -41,24 +79,33 @@ const prefijo_fragmento_sesion = '#sesion=';
 let token_en_memoria = null;
 
 if (location.hash.startsWith(prefijo_fragmento_sesion)) {
-  token_en_memoria = decodeURIComponent(location.hash.slice(prefijo_fragmento_sesion.length));
+  const token_fragmento = decodeURIComponent(location.hash.slice(prefijo_fragmento_sesion.length));
+  // El fragmento se borra de la barra siempre, se acepte o no
   history.replaceState(null, '', location.pathname + location.search);
+  if (aceptar_fragmento_sesion({ referrer: document.referrer, origen: location.origin, almacen_disponible: almacen_sesion_disponible() })) {
+    token_en_memoria = token_fragmento;
+    // Recarga o navegación posterior en modo memoria: sigue habiendo un fallo real de almacenamiento
+    fallos_almacen = ['sin almacenamiento (sesión recibida por el enlace)'];
+  } else {
+    console.warn('Se ignoró un #sesion= que no venía de este sitio o con almacenamiento disponible.');
+  }
 }
 
-// Con la sesión en memoria, los enlaces internos llevan el token a la página siguiente
+// Con la sesión en memoria, los enlaces internos llevan el token a la página siguiente. Se navega con location.assign
+// en vez de reescribir enlace.href: así el token no se queda pegado al enlace (copiarlo o arrastrarlo lo filtraba)
 document.addEventListener('click', (evento) => {
   if (!token_en_memoria || evento.defaultPrevented) return;
+  // Ctrl/⌘/Shift o botón central abren otra pestaña: esa no tendrá sesión, pero tampoco se le pega el token
+  if (evento.button !== 0 || evento.ctrlKey || evento.metaKey || evento.shiftKey || evento.altKey) return;
   const enlace = evento.target.closest?.('a[href]');
   if (!enlace || enlace.target === '_blank' || enlace.hasAttribute('download')) return;
   const destino = new URL(enlace.href, location.href);
   if (destino.origin !== location.origin) return;
+  evento.preventDefault();
   // Un enlace a la misma página la recargaría y la sesión en memoria se perdería
-  if (destino.pathname === location.pathname && destino.search === location.search) {
-    evento.preventDefault();
-    return;
-  }
+  if (destino.pathname === location.pathname && destino.search === location.search) return;
   destino.hash = prefijo_fragmento_sesion.slice(1) + encodeURIComponent(token_en_memoria);
-  enlace.href = destino.href;
+  location.assign(destino.href);
 });
 
 // Devuelve true si el token quedó guardado en alguna parte
@@ -73,8 +120,12 @@ function guardar_token(token) {
     }
   }
   try {
-    escribir_cookie(clave_token, token, duracion_sesion_s);
-    if (leer_cookie(clave_token) === token) return true;
+    // La cookie de la sesión vive en Path=panel_control/ y desde el login (/) no se puede leer: se comprueba con una
+    // cookie de prueba en Path=/ que las cookies funcionan y luego se escribe la de verdad
+    if (almacen_sesion_disponible()) {
+      escribir_cookie(clave_token, token, duracion_sesion_s);
+      return true;
+    }
     fallos_almacen.push(`cookie: ${navigator.cookieEnabled ? 'no se guardó' : 'desactivadas'}`);
   } catch (error) {
     fallos_almacen.push(`cookie: ${error.name}`);
@@ -109,11 +160,21 @@ function leer_token() {
   return leer_cookie(clave_token) || token_en_memoria;
 }
 
+// Cambiar la contraseña propia invalida el token actual (token_version en la API) y la API devuelve uno nuevo:
+// se reemplaza el guardado para no sacar al usuario del panel
+function reemplazar_token(token) {
+  borrar_token();
+  return guardar_token(token);
+}
+
 function borrar_token() {
   for (const nombre of almacenes_sesion) {
     try { window[nombre].removeItem(clave_token); } catch (error) { /* bloqueado */ }
   }
-  try { escribir_cookie(clave_token, '', 0); } catch (error) { /* sin cookies */ }
+  try {
+    escribir_cookie(clave_token, '', 0);
+    escribir_cookie(clave_token, '', 0, '/');      // la de versiones anteriores (Path=/)
+  } catch (error) { /* sin cookies */ }
   token_en_memoria = null;
 }
 
@@ -224,6 +285,14 @@ if (formulario_login) {
 
       if (!respuesta.ok) {
         const es_credencial_invalida = respuesta.status === 401 || respuesta.status === 404;
+        if (respuesta.status === 429) {
+          // Límite de intentos de la API (security_bm.limitador_login): Retry-After trae los segundos
+          const segundos = Number.parseInt(respuesta.headers.get('Retry-After') ?? '', 10);
+          mostrar_error(Number.isFinite(segundos)
+            ? `Demasiados intentos. Espera ${segundos} s antes de volver a intentar.`
+            : 'Demasiados intentos. Espera un momento antes de volver a intentar.');
+          return;
+        }
         mostrar_error(es_credencial_invalida
           ? 'Usuario o contraseña incorrectos.'
           : `El servidor respondió con un error (${respuesta.status}).`);

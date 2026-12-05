@@ -322,6 +322,20 @@
 .boton_mando:hover:not(:disabled) { background: var(--color_superficie_hover); border-color: rgba(111, 180, 255, .45); translate: 0 -2px; }
 .boton_mando:disabled { opacity: .4; cursor: not-allowed; }
 .boton_mando.esta_enviado { border-color: var(--color_acento); background: rgba(111, 180, 255, .12); }
+/* Armar y Despegar: primer clic = "¿…? Pulsa otra vez" (main.js, pedir_confirmacion_mando) */
+.boton_armar.esta_confirmando, .boton_mando.esta_confirmando {
+  color: var(--color_alerta); border-color: var(--color_alerta); background: rgba(255, 200, 90, .08);
+}
+
+/* Aviso de los mandos: PARO o desarmado no entregados, dron desconectado armado. Fuera de las pestañas y persistente */
+.aviso_mandos {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 12px 18px; border-radius: 14px; border: 1px solid rgba(255, 130, 110, .55);
+  background: rgba(255, 110, 90, .12); color: var(--color_error);
+  font-size: var(--texto_md); font-weight: 600; line-height: 1.45;
+}
+.aviso_mandos[hidden] { display: none; }
+.aviso_mandos .boton_texto { flex: none; color: var(--color_texto); }
 
 /* Selector por segmentos (modo de vuelo) */
 .selector_segmentos { margin: 0; padding: 0; border: none; display: flex; flex-direction: column; gap: 10px; min-width: 0; }

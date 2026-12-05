@@ -126,8 +126,9 @@ def zonas_activas() -> dict:
             "geometry": circulo_geojson(lat, lon, radio_zona_m),
             "properties": {
                 "alerta": alerta.get("number"),
-                "profundidad_m": alerta.get("profundidad_m"),
-                "umbral_m": alerta.get("umbral_m"),
+                #valor_json: una alerta vieja con NaN no debe tumbar el mapa de todos (L2-01)
+                "profundidad_m": valor_json(alerta.get("profundidad_m")),
+                "umbral_m": valor_json(alerta.get("umbral_m")),
                 "radio_m": radio_zona_m,
                 "date": fecha_iso(alerta.get("date")),
                 "machine": alerta.get("machine"),
@@ -150,6 +151,21 @@ def valor_json(valor):
         return None
     if isinstance(valor, (list, tuple)):
         return [valor_json(v) for v in valor]
+    return valor
+
+
+def limpiar_json(valor):
+    """Copia de valor sin NaN ni Infinity (pasan a None), recorriendo dicts y listas.
+
+    Defensa en profundidad para lo que ya esté guardado de antes (L2-01): Starlette serializa con
+    allow_nan=False, así que un solo NaN en un documento convertiría la respuesta en un 500.
+    """
+    if isinstance(valor, float):
+        return valor if math.isfinite(valor) else None
+    if isinstance(valor, dict):
+        return {clave: limpiar_json(v) for clave, v in valor.items()}
+    if isinstance(valor, (list, tuple)):
+        return [limpiar_json(v) for v in valor]
     return valor
 
 

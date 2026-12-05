@@ -31,6 +31,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -40,6 +41,9 @@ ruta_clave = raiz_repo / "API" / "ota_deploy_key.txt"
 herramientas = Path.home() / ".espressif" / "tools"
 ruta_idf = Path(os.environ.get("IDF_PATH", r"C:\Espressif\frameworks\esp-idf-v6.0.3"))
 tiempo_max_s = 300
+# Rollback del firmware (ota_dron.c): 120 s sin auth_ok + salud de vuelo, más el arranque.
+# Pasado esto desde "instalado", si el dron sigue reportando la versión vieja, se revirtió.
+tiempo_rollback_s = 150
 
 
 def salir(texto, codigo=1):
@@ -96,12 +100,15 @@ def compilar(proyecto):
 # ---------------------------------------------------------------------------
 
 def pedir(api, metodo, ruta, clave, cuerpo=None, tipo=None):
+    #Solo http(s): una --api con file:// u otro esquema no debe abrir archivos locales
+    if urllib.parse.urlsplit(api).scheme not in ("http", "https"):
+        sys.exit(f"--api no válida (solo http/https): {api}")
     cabeceras = {"X-OTA-Key": clave}
     if tipo:
         cabeceras["Content-Type"] = tipo
-    peticion = urllib.request.Request(f"{api}{ruta}", data=cuerpo, method=metodo, headers=cabeceras)
+    peticion = urllib.request.Request(f"{api}{ruta}", data=cuerpo, method=metodo, headers=cabeceras)  # noqa: S310 - esquema verificado
     try:
-        with urllib.request.urlopen(peticion, timeout=60) as respuesta:
+        with urllib.request.urlopen(peticion, timeout=60) as respuesta:  # noqa: S310 - esquema verificado
             return json.loads(respuesta.read())
     except urllib.error.HTTPError as error:
         detalle = error.read().decode("utf-8", "replace")
@@ -127,8 +134,11 @@ def seguir(api, clave, maquina, version, version_anterior):
     ultimo = None
     visto_desconectado = False
     visto_instalado = False
+    visto_nueva = False
+    t_instalado = None
+    ruta_estado = "/ota/status?" + urllib.parse.urlencode({"machine": maquina})
     while time.monotonic() < fin:
-        estado = pedir(api, "GET", f"/ota/status?machine={maquina}", clave)
+        estado = pedir(api, "GET", ruta_estado, clave)
         ota = estado.get("ota") or {}
         texto = (estado["connected"], ota.get("estado"), ota.get("porcentaje"))
         if texto != ultimo:
@@ -144,10 +154,19 @@ def seguir(api, clave, maquina, version, version_anterior):
         if estado["connected"] and ota.get("estado") == "confirmado" and estado.get("version") == version:
             print(f"Listo: {maquina} corre la versión {version} y está conectado a la API.")
             return
-        if ota.get("estado") == "instalado":
+        if ota.get("estado") == "instalado" and not visto_instalado:
             visto_instalado = True
-        #Volvió con la versión vieja tras reiniciar
-        if visto_desconectado and estado["connected"] and estado.get("version") == version_anterior \
+            t_instalado = time.monotonic()
+        if estado["connected"] and estado.get("version") == version:
+            visto_nueva = True
+        # Volvió con la versión vieja tras reiniciar (auditoría L3-16). No basta con haber visto
+        # "connected: False": si la conexión nueva reemplaza a la vieja antes de que la API note el
+        # corte, ese estado nunca se ve. Por eso también cuenta haber visto la versión nueva, o que
+        # pasó el plazo del rollback desde "instalado" (la versión subida siempre es MAYOR que la
+        # anterior, salvo --forzar-version, así que la vieja no se confunde con la nueva).
+        reinicio_visto = visto_desconectado or visto_nueva or \
+            (t_instalado is not None and time.monotonic() - t_instalado > tiempo_rollback_s)
+        if reinicio_visto and estado["connected"] and estado.get("version") == version_anterior \
                 and version != version_anterior:
             if visto_instalado:
                 salir(f"{maquina} volvió con {version_anterior}: la versión {version} no arrancó bien y se revirtió")
@@ -155,6 +174,17 @@ def seguir(api, clave, maquina, version, version_anterior):
                   "(¿reinicio por alimentación o Wi-Fi débil?). El firmware viejo sigue intacto")
         time.sleep(2)
     salir(f"pasaron {tiempo_max_s} s sin confirmación de {maquina}")
+
+
+def version_mayor(nueva, actual):
+    """True si nueva > actual comparando N.N.N como números (igual que ota_dron.c)."""
+    def partes(v):
+        numeros = re.match(r"^(\d+(?:\.\d+){0,3})", v or "")
+        return [int(x) for x in numeros.group(1).split(".")] + [0] * 4 if numeros else None
+    a, b = partes(nueva), partes(actual)
+    if a is None or b is None:
+        return False
+    return a[:4] > b[:4]
 
 
 def main():
@@ -165,6 +195,8 @@ def main():
     argumentos.add_argument("--notas", default=None, help="qué cambia en esta versión")
     argumentos.add_argument("--sin-compilar", action="store_true")
     argumentos.add_argument("--solo-subir", action="store_true")
+    argumentos.add_argument("--forzar-version", action="store_true",
+                            help="desplegar aunque la versión no sea mayor (el dron debe estar en modo banco)")
     opciones = argumentos.parse_args()
 
     proyecto = Path(opciones.proyecto).resolve()
@@ -172,6 +204,10 @@ def main():
         salir(f"falta {ruta_clave}: arranca la API una vez y se crea sola")
     clave = ruta_clave.read_text(encoding="utf-8").strip()
     api = opciones.api.rstrip("/")
+    # La API solo acepta X-OTA-Key sin proxy delante (auditoría L3-08): por el túnel responde 401.
+    if urllib.parse.urlparse(api).hostname not in ("127.0.0.1", "localhost", "::1"):
+        print(f"Aviso: {api} no es local; la API rechaza X-OTA-Key por el túnel. Usa http://127.0.0.1:8001 "
+              "en la PC de la API.")
 
     if not opciones.sin_compilar:
         compilar(proyecto)
@@ -183,7 +219,7 @@ def main():
 
     estado = None
     if not opciones.solo_subir:
-        estado = pedir(api, "GET", f"/ota/status?machine={opciones.maquina}", clave)
+        estado = pedir(api, "GET", "/ota/status?" + urllib.parse.urlencode({"machine": opciones.maquina}), clave)
         if not estado["connected"]:
             salir(f"{opciones.maquina} no está conectado a la API")
         if "ota" not in estado.get("acciones", []):
@@ -194,9 +230,15 @@ def main():
           f"({subido['size'] / 1024:.0f} KB, sha256 {subido['sha256'][:12]})")
     if opciones.solo_subir:
         return
-    if subido["version"] == estado.get("version"):
-        print(f"Aviso: el dron ya corre la versión {subido['version']}. Sube PROJECT_VER en el CMakeLists "
-              "para distinguirlas; se instala de todos modos.")
+    # Desde la auditoría R1 (L5-03) el firmware del dron rechaza una versión igual o menor que la
+    # instalada salvo que esté en modo banco. Se avisa antes de mandar el deploy.
+    if not version_mayor(subido["version"], estado.get("version")):
+        if not opciones.forzar_version:
+            salir(f"el dron ya corre {estado.get('version')} y este .bin es {subido['version']}: sube PROJECT_VER "
+                  "en el CMakeLists. Para reinstalar o bajar de versión pon el dron en modo banco desde el panel "
+                  "y usa --forzar-version")
+        print(f"Aviso: {subido['version']} no es mayor que {estado.get('version')}: el dron solo lo acepta "
+              "si está en modo banco.")
     pedir(api, "POST", "/ota/deploy", clave, json.dumps({"number": subido["number"], "machine": opciones.maquina}).encode(),
           "application/json")
     seguir(api, clave, opciones.maquina, subido["version"], estado.get("version"))

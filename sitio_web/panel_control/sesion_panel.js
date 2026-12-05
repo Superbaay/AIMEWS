@@ -32,9 +32,9 @@ const secciones_panel = [
   { ruta: 'index.html', texto: 'Home', icono: '<path d="M3.5 11 12 4l8.5 7"></path><path d="M6 9.5V20h12V9.5"></path><path d="M10 20v-5.5h4V20"></path>' },
   { ruta: 'Control_dron/index.html', texto: 'Dron', icono: '<circle cx="6" cy="6" r="2.5"></circle><circle cx="18" cy="6" r="2.5"></circle><circle cx="6" cy="18" r="2.5"></circle><circle cx="18" cy="18" r="2.5"></circle><path d="M8 8l2.2 2.2M16 8l-2.2 2.2M8 16l2.2-2.2M16 16l-2.2-2.2"></path><rect x="10" y="10" width="4" height="4" rx="1"></rect>' },
   { ruta: 'misiones/index.html', texto: 'Missions', icono: '<path d="M12 21s-6.5-5.6-6.5-11A6.5 6.5 0 0 1 18.5 10c0 5.4-6.5 11-6.5 11z"></path><circle cx="12" cy="10" r="2.5"></circle>' },
-  { ruta: 'ingineer_log/index.html', texto: 'Logbook', icono: '<path d="M2 9h20"></path><path d="M3.5 9l.6 4.2a2.5 2.5 0 0 0 2.5 2.3h.8a2.5 2.5 0 0 0 2.5-2.3L10.2 9"></path><path d="M13.8 9l.3 4.2a2.5 2.5 0 0 0 2.5 2.3h.8a2.5 2.5 0 0 0 2.5-2.3L20.5 9"></path>' },
-  { ruta: 'user_shetings/index.html', texto: 'Users', icono: '<circle cx="12" cy="8" r="3.5"></circle><path d="M5 20c0-3.6 3.1-6 7-6s7 2.4 7 6"></path>' },
-  { ruta: 'machine_shetings/index.html', texto: 'Machines', icono: '<circle cx="12" cy="12" r="3"></circle><circle cx="12" cy="12" r="6.5"></circle><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"></path>' },
+  { ruta: 'engineer_log/index.html', texto: 'Logbook', icono: '<path d="M2 9h20"></path><path d="M3.5 9l.6 4.2a2.5 2.5 0 0 0 2.5 2.3h.8a2.5 2.5 0 0 0 2.5-2.3L10.2 9"></path><path d="M13.8 9l.3 4.2a2.5 2.5 0 0 0 2.5 2.3h.8a2.5 2.5 0 0 0 2.5-2.3L20.5 9"></path>' },
+  { ruta: 'user_settings/index.html', texto: 'Users', icono: '<circle cx="12" cy="8" r="3.5"></circle><path d="M5 20c0-3.6 3.1-6 7-6s7 2.4 7 6"></path>' },
+  { ruta: 'machine_settings/index.html', texto: 'Machines', icono: '<circle cx="12" cy="12" r="3"></circle><circle cx="12" cy="12" r="6.5"></circle><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"></path>' },
   // rol: la sección solo aparece para ese rol (la API también lo exige: ota_rt.py es solo O5-1)
   { ruta: 'ota/index.html', texto: 'OTA', rol: 'O5-1', icono: '<path d="M12 15V4"></path><path d="M7.5 8.5 12 4l4.5 4.5"></path><path d="M4 14v4.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V14"></path>' },
 ];
@@ -144,7 +144,13 @@ async function pedir_api(ruta, opciones = {}) {
     throw new Error('sesion_invalida');
   }
   if (!respuesta.ok) {
-    const error = new Error(`La API respondió con un error (${respuesta.status}).`);
+    // El detail de la API (p. ej. "La contraseña actual no es correcta") es más útil que el código solo
+    let detalle = '';
+    try {
+      const cuerpo = await respuesta.json();
+      if (typeof cuerpo?.detail === 'string') detalle = cuerpo.detail;
+    } catch (error) { /* cuerpo vacío o no JSON */ }
+    const error = new Error(detalle ? `${detalle} (${respuesta.status})` : `La API respondió con un error (${respuesta.status}).`);
     error.estado = respuesta.status;
     throw error;
   }
@@ -161,6 +167,62 @@ function enviar_json(ruta, metodo, cuerpo) {
 
 // ===== Fechas =====
 // MongoDB devuelve las fechas sin zona horaria aunque se guarden en UTC
+// Pide la contraseña del usuario para confirmar una acción sensible: la API la exige al crear, rotar o
+// borrar máquinas y al subir o desplegar firmware (auditoría R3A-02). Devuelve la contraseña o null si se
+// cancela. Ventana modal propia (prompt() mostraría el texto) armada con DOM, sin innerHTML
+function pedir_password_confirmacion(motivo) {
+  return new Promise((resolver) => {
+    const dialogo = document.createElement('dialog');
+    dialogo.className = 'dialogo_confirmar';
+    const formulario = document.createElement('form');
+    const titulo = document.createElement('p');
+    titulo.className = 'dialogo_confirmar_titulo';
+    titulo.textContent = motivo;
+    const etiqueta = document.createElement('label');
+    etiqueta.className = 'campo';
+    const texto = document.createElement('span');
+    texto.className = 'campo_etiqueta';
+    texto.textContent = 'Tu contraseña actual';
+    const campo = document.createElement('input');
+    campo.type = 'password';
+    campo.className = 'campo_entrada';
+    campo.autocomplete = 'current-password';
+    etiqueta.append(texto, campo);
+    const fila = document.createElement('div');
+    fila.className = 'dialogo_confirmar_botones';
+    const cancelar = document.createElement('button');
+    cancelar.type = 'button';
+    cancelar.className = 'boton_texto';
+    cancelar.textContent = 'Cancelar';
+    const aceptar = document.createElement('button');
+    aceptar.type = 'submit';
+    aceptar.className = 'boton_primario';
+    aceptar.textContent = 'Confirmar';
+    fila.append(cancelar, aceptar);
+    formulario.append(titulo, etiqueta, fila);
+    dialogo.append(formulario);
+    document.body.append(dialogo);
+    let valor = null;
+    cancelar.addEventListener('click', () => dialogo.close());
+    formulario.addEventListener('submit', (evento) => {
+      evento.preventDefault();
+      if (!campo.value) {
+        campo.classList.add('campo_entrada_invalido');
+        return;
+      }
+      valor = campo.value;
+      dialogo.close();
+    });
+    dialogo.addEventListener('close', () => {
+      campo.value = '';
+      dialogo.remove();
+      resolver(valor);
+    });
+    dialogo.showModal();
+    campo.focus();
+  });
+}
+
 function leer_fecha(valor) {
   if (!valor) return null;
   const tiene_zona = /Z|[+-]\d{2}:\d{2}$/.test(valor);

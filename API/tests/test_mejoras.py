@@ -13,9 +13,8 @@ from pymongo.errors import DuplicateKeyError
 
 from conftest import nombre_maquina, nombre_panel, token_usuario
 from Library import db_bm
-from Library.escritor_bm import escritor_global
 from Routers_BM import camera_rt
-from test_drone_ws import conectar_dron, conectar_panel, esperar, recibir_hasta
+from test_drone_ws import conectar_dron, conectar_panel, esperar, preparar_plan, recibir_hasta
 
 telemetria_ejemplo = {
     "acelerometer_gyroscope": {"roll_angle": 1.0, "pitch_angle": -0.5, "yaw_angle": 90.0},
@@ -52,23 +51,23 @@ def test_maquina_borrada_no_reutiliza_numero_ni_renumera(cliente, db):
     numeros = []
     for nombre in ("maq_a", "maq_b"):
         r = cliente.post("/machine_rt/new_machine_rt", headers=auth(token),
-                         json={"name": nombre, "password": "clave-123", "model": "x"})
+                         json={"password_actual": "clave-panel-123", "name": nombre, "password": "clave-123", "model": "x"})
         assert r.status_code == 200, r.text
         numeros.append(r.json()["number"])
     a, b = numeros
     assert cliente.request("DELETE", "/machine_rt/delete_machine_rt", headers=auth(token),
-                           json={"number": a}).status_code == 200
+                           json={"password_actual": "clave-panel-123", "number": a}).status_code == 200
     #b conserva su número y la siguiente máquina no recibe el de a
     assert db.machine_rt.user.find_one({"name": "maq_b"})["number"] == b
     r = cliente.post("/machine_rt/new_machine_rt", headers=auth(token),
-                     json={"name": "maq_c", "password": "clave-123", "model": "x"})
+                     json={"password_actual": "clave-panel-123", "name": "maq_c", "password": "clave-123", "model": "x"})
     assert r.json()["number"] > b
     assert "password" not in r.json()
 
 
 def test_bitacora_no_renumera(cliente, db):
     token = token_usuario()
-    log = {"name": "prueba", "onwer": "x", "number": 0, "problem": "p", "hipothesis": "h",
+    log = {"name": "prueba", "owner": "x", "number": 0, "problem": "p", "hypothesis": "h",
            "solution": "s", "result": "r", "date_creation": "2026-11-23T00:00:00Z", "log": "l"}
     n1 = cliente.post("/engineer_log/new", headers=auth(token), json=log).json()["number"]
     n2 = cliente.post("/engineer_log/new", headers=auth(token), json=log).json()["number"]
@@ -144,8 +143,11 @@ def evento(tipo_mision, **campos):
 
 
 def correr_mision(cliente, panel, dron, tipo, eventos):
+    #Contrato "Geocerca en iniciar_mision": la misión sale de un plan guardado (plan_number), con el
+    #dron reportando fix GPS dentro de la geocerca; antes se mandaba coordinates_list directo
+    plan = preparar_plan(cliente, dron, puntos=waypoints)
     panel.send_json({"tipo": "comando", "action": "iniciar_mision", "machine": nombre_maquina,
-                     "mision": {"tipo": tipo, "coordinates_list": waypoints}})
+                     "mision": {"tipo": tipo, "plan_number": plan}})
     assert recibir_hasta(panel, "comando")["api_response"]["message"].startswith("Enviado a 1")
     assert recibir_hasta(dron, "comando")["action"] == "iniciar_mision"
     for e in eventos:

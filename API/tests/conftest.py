@@ -24,6 +24,10 @@ ruta_clave.parent.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("SAMATI_OTA_KEY_FILE", str(ruta_clave.parent / "clave_ota.txt"))
 #Fotos de las alertas (Library/misiones_bm.py): tampoco se escriben en API/uploads
 os.environ.setdefault("SAMATI_ALERTAS_DIR", str(ruta_clave.parent / "alertas"))
+#Avisos a Protección Civil (Library/notificaciones_bm.py): nunca la configuración real ni variables del sistema
+os.environ["SAMATI_NOTIFICACIONES_FILE"] = str(ruta_clave.parent / "notificaciones_inexistente.json")
+for _variable in [v for v in os.environ if v.startswith(("SAMATI_SMTP_", "SAMATI_TELEGRAM_"))]:
+    del os.environ[_variable]
 nombre_base = os.environ.setdefault("SAMATI_DB_NOMBRE", "SAMATI_sim_api")
 if nombre_base == "SAMATI":
     raise RuntimeError("Las pruebas nunca usan la base SAMATI: usa SAMATI_DB_NOMBRE=SAMATI_sim_api")
@@ -41,7 +45,7 @@ sys.path.insert(0, str(ruta_api))
 import pytest
 from fastapi.testclient import TestClient
 
-from Library import db_bm, segurity_bm
+from Library import db_bm, security_bm
 import main
 
 nombre_maquina = "sim_prueba"
@@ -58,13 +62,13 @@ def db():
     for numero, nombre in enumerate((nombre_maquina, nombre_maquina_2), start=1):
         base.machine_rt.user.insert_one({
             "name": nombre, "number": numero, "role": "4", "model": "simulador",
-            "password": segurity_bm.encode_password(clave_maquina),
+            "password": security_bm.encode_password(clave_maquina),
             "date_creation": "2026-11-17T00:00:00Z", "type": "machine",
         })
-    #Las rutas con rol vuelven a leer el rol en la base (segurity_bm.rol_efectivo): el usuario
+    #Las rutas con rol vuelven a leer el rol en la base (security_bm.rol_efectivo): el usuario
     #de los tokens de prueba tiene que existir. Con O5-1 en la base, el rol que manda es el del token
     base.user.insert_one({"name": nombre_panel, "role": "O5-1", "type": "user",
-                          "password": segurity_bm.encode_password("clave-panel-123"),
+                          "password": security_bm.encode_password("clave-panel-123"),
                           "date": "2026-11-17T00:00:00Z"})
     yield base
     base.client.drop_database(nombre_base)
@@ -93,7 +97,7 @@ def token_maquina_2(cliente):
 
 
 def token_usuario(nombre=nombre_panel, rol="O5-1", tipo="user"):
-    return segurity_bm.create_token(SimpleNamespace(name=nombre, role=rol, type=tipo))
+    return security_bm.create_token(SimpleNamespace(name=nombre, role=rol, type=tipo))
 
 
 @pytest.fixture

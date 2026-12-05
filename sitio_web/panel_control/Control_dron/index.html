@@ -3,14 +3,17 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <!-- CSP (auditoría L4-14): solo scripts del propio sitio y conexiones a la API. frame-ancestors no se puede poner en un
+       meta: va como cabecera en servidor_sitio.py. 'unsafe-inline' en estilos por los style="--retraso:…" del HTML -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' blob: https://api.superbaay.dev wss://api.superbaay.dev http://127.0.0.1:8001 ws://127.0.0.1:8001 http://localhost:8001 ws://localhost:8001 https://tile.openstreetmap.org; media-src 'self' blob:; worker-src 'self' blob:; child-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'">
   <title>Control del dron · SAMATI</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="../../styless.css?v=3">
-  <link rel="stylesheet" href="../styless.css?v=8">
+  <link rel="stylesheet" href="../../styless.css?v=4">
+  <link rel="stylesheet" href="../styless.css?v=9">
   <link rel="stylesheet" href="../../vendor/maplibre-gl@6.18.0/maplibre-gl.css">
   <link rel="stylesheet" href="../mapa_samati.css?v=1">
-  <link rel="stylesheet" href="styless.css?v=11">
+  <link rel="stylesheet" href="styless.css?v=12">
 </head>
 <body class="pagina_panel">
 
@@ -49,6 +52,13 @@
           <span class="etiqueta_mono">Acceso restringido</span>
           <h2 class="titulo_tarjeta">Tu rol no permite controlar el dron.</h2>
         </article>
+
+        <!-- Aviso de los mandos: fuera de las pestañas para que se vea desde cualquiera (PARO o desarmado no entregados,
+             dron desconectado estando armado, cambio de máquina bloqueado). main.js: mostrar_aviso_mandos -->
+        <div class="aviso_mandos" id="aviso_mandos" role="alert" hidden>
+          <span id="aviso_mandos_texto"></span>
+          <button type="button" class="boton_texto" id="boton_cerrar_aviso_mandos">Entendido</button>
+        </div>
 
         <div class="cuadricula_control" id="cuadricula_control">
           <div class="columna_control columna_video revelar" style="--retraso:60ms">
@@ -204,6 +214,7 @@
             <dl class="datos_vuelo">
               <div class="dato_vuelo"><dt>Failsafe</dt><dd class="numero_mono" id="dato_failsafe">—</dd></div>
               <div class="dato_vuelo"><dt>Sin control</dt><dd class="numero_mono" id="dato_sin_control">—</dd></div>
+              <div class="dato_vuelo"><dt>Geocerca</dt><dd class="numero_mono" id="dato_geocerca">—</dd></div>
               <div class="dato_vuelo"><dt>Batería</dt><dd class="numero_mono" id="dato_voltaje">—</dd></div>
               <div class="dato_vuelo"><dt>Por celda</dt><dd class="numero_mono" id="dato_celda">—</dd></div>
             </dl>
@@ -385,6 +396,11 @@
                   <label for="rango_us_prueba" class="control_rango">
                     <span class="control_rango_cabecera"><span class="campo_etiqueta">Pulso al ESC</span><output class="numero_mono" id="valor_us_prueba" for="rango_us_prueba">1100 µs</output></span>
                     <input type="range" id="rango_us_prueba" class="deslizador" min="1000" max="1500" step="10" value="1100">
+                  </label>
+                  <!-- Sin esta casilla el botón queda deshabilitado (se desmarca al cambiar de máquina, con el PARO y al salir del banco) -->
+                  <label for="confirmar_sin_helices_motor" class="casilla_confirmacion">
+                    <input type="checkbox" id="confirmar_sin_helices_motor">
+                    <span>Confirmo que <strong>quité las 4 hélices</strong> antes de girar un motor.</span>
                   </label>
                   <button type="button" class="boton_mantener" id="boton_probar_motor" disabled>Mantén pulsado para girar el motor</button>
                   <p class="nota_control">Mientras lo mantienes, el panel repite la orden cada segundo; al soltar manda 1000 µs (parado). Si la orden deja de llegar, el dron apaga el motor solo a los 3 s. Tope: 1500 µs.</p>
@@ -615,7 +631,7 @@
 
                 <div class="fila_altitud">
                   <label for="campo_altitud_defecto" class="campo_etiqueta" title="Altitud de los waypoints nuevos, en metros">Altitud (m)</label>
-                  <input type="number" id="campo_altitud_defecto" class="campo_entrada campo_numero" min="0.5" max="122" step="0.5" value="12" autocomplete="off">
+                  <input type="number" id="campo_altitud_defecto" class="campo_entrada campo_numero" min="0.5" max="122" step="0.5" value="10" autocomplete="off">
                   <button type="button" class="boton_texto" id="boton_altitud_todos">Aplicar a todos</button>
                 </div>
 
@@ -704,14 +720,15 @@
     </main>
   </div>
 
-  <script src="../../main.js?v=7"></script>
-  <script src="../sesion_panel.js?v=8"></script>
-  <script src="../enlace_ws.js?v=1"></script>
+  <script src="../../main.js?v=9"></script>
+  <script src="../sesion_panel.js?v=11"></script>
+  <script src="../logica_panel.js?v=2"></script>
+  <script src="../enlace_ws.js?v=3"></script>
   <script src="../../vendor/pmtiles@4.5.0/pmtiles.js"></script>
   <script src="../../vendor/protomaps-basemaps@5.7.2/basemaps.js"></script>
-  <script src="../mapa_samati.js?v=2"></script>
-  <script src="../plan_mision.js?v=2"></script>
-  <script src="mapa_vivo.js?v=3"></script>
-  <script src="main.js?v=9"></script>
+  <script src="../mapa_samati.js?v=3"></script>
+  <script src="../plan_mision.js?v=4"></script>
+  <script src="mapa_vivo.js?v=4"></script>
+  <script src="main.js?v=13"></script>
 </body>
 </html>

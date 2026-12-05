@@ -7,8 +7,14 @@
 //   contexto.leer_estado()  -> {enlace, armado, maquina, admite_mision}   (estado de los mandos en este momento)
 //   contexto.enviar_comando(accion, datos) -> bool                        (el MISMO envío que los demás comandos)
 //   contexto.registrar(texto, tipo)                                       (pestaña Registro)
-// y llama a lo que devuelve: telemetria(machine, datos), refrescar(), respuesta_comando(texto, enviado),
-// evento_mision(mensaje).
+// y llama a lo que devuelve: telemetria(machine, datos), refrescar(), respuesta_comando(texto),
+// evento_mision(mensaje), cambiar_maquina(nombre).
+// Envío (contrato docs/mapa/contratos_mapa.md §7): {"tipo":"comando","action":"iniciar_mision","machine":M,
+// "mision":{"plan_number":N,"tipo":"seco|inundado"}}. Nada de waypoints: la API carga el plan guardado, lo revalida,
+// exige telemetría con fix de hace ≤ 5 s dentro de la geocerca y le manda al dron home, coordinates_list, geocerca_m,
+// altura_max_m y mission_number. Un plan sin guardar se guarda (POST /mission_plans) al pulsar "Enviar".
+// Geocerca al enviar: solo vale una posición de LA máquina elegida y reciente (tiempo_sin_posicion_ms, logica_panel.js
+// posicion_vigente). Al cambiar de máquina se olvidan su posición y el home que se tomó de ella.
 //
 // Marcador: cada mensaje "telemetria" del /ws llama a capa_dron_actualizar (setData, sin recrear capas), así el
 // marcador sigue la frecuencia de la telemetría. Rumbo: acelerometer_gyroscope.yaw_angle (el mismo dato que el
@@ -16,10 +22,9 @@
 //
 // Home (decisión de D): la PRIMERA posición con fix del dron elegido pasa a ser el home, salvo que ya haya uno
 // (puesto a mano o de un plan cargado). Respaldo sin fix: "Fijar con un clic en el mapa" (el siguiente clic en el
-// mapa pone el home; Esc cancela). El home sirve para validar la geocerca aquí y en la API; el dron NO lo recibe
-// (check_mision solo reenvía tipo y coordinates_list). OJO (revisión fase 2, M1): hoy NI la API por /ws NI el
-// firmware de enbedded/Dron aplican geocerca; esta página y POST /mission_plans son las únicas barreras. Por eso
-// no se deja enviar sin fix del dron ni si el dron está a más de la geocerca del home del plan.
+// mapa pone el home; Esc cancela). El home viaja guardado en el plan: la API valida con él la geocerca al enviar y se
+// lo manda al dron (§7.3). Esta página repite la comprobación antes (sin fix reciente del dron, o con el dron fuera de
+// la geocerca del home, no deja enviar) para avisar antes de que la API lo rechace.
 //
 // Validación: ../plan_mision.js (copia EXACTA de API/Library/mapa_bm.validar_nombre + validar_plan (mismas constantes, mismo orden y
 // mismos textos). Los waypoints con error se pintan en rojo (capa_waypoints_dibujar con invalidos) y el envío
@@ -200,17 +205,23 @@ function iniciar_mapa_vivo(contexto) {
   }
 
   // ===== Telemetría =====
+  // Otra máquina: su rastro, su posición y el home tomado de ella no son los de la anterior
+  function cambiar_maquina(nombre) {
+    if (nombre === maquina_mapa) return;
+    if (mapa && maquina_mapa) capa_dron_limpiar(mapa);
+    maquina_mapa = nombre || '';
+    posicion_dron = null;
+    ultima_posicion_ms = 0;
+    tiempos_posicion = [];
+    if (origen === 'dron') { home = null; origen = ''; plan_cambiado(); }
+    pintar_posicion('Sin GPS');
+    refrescar();
+  }
+
   function telemetria(machine, datos) {
     const { maquina } = contexto.leer_estado();
     if (machine && maquina && machine !== maquina) return;
-    if (machine && machine !== maquina_mapa) {
-      // Otra máquina: su rastro y su posición no son los de la anterior
-      if (mapa && maquina_mapa) capa_dron_limpiar(mapa);
-      maquina_mapa = machine;
-      posicion_dron = null;
-      tiempos_posicion = [];
-      if (origen === 'dron') { home = null; origen = ''; plan_cambiado(); }
-    }
+    if (machine && machine !== maquina_mapa) cambiar_maquina(machine);
     const gps = datos && typeof datos.gps === 'object' && datos.gps ? datos.gps : {};
     const hay_fix = gps.fix !== false && es_coordenada_mision(gps.latitude, gps.longitude)
       && !(gps.latitude === 0 && gps.longitude === 0);
@@ -365,11 +376,20 @@ function iniciar_mapa_vivo(contexto) {
       return 'El plan no es válido (' + errores_cliente.length + (errores_cliente.length === 1 ? ' error' : ' errores') + '): ' + errores_cliente[0].mensaje + '.';
     }
     if (errores_api.length) return 'La API rechazó el plan: corrígelo y vuelve a guardarlo.';
-    if (!plan_esta_guardado()) return 'Guarda el plan antes de enviarlo.';
+    // La API solo acepta planes guardados (contrato §7): si no lo está, "Enviar" lo guarda primero, para lo que hace
+    // falta un nombre válido
+    if (!plan_esta_guardado() && validar_nombre_plan(campo_nombre_plan.value).length) {
+      return 'Escribe un nombre para el plan: la API solo acepta planes guardados y se guarda al enviarlo.';
+    }
+    if (guardando) return 'Guardando el plan…';
     if (!admite_mision) return 'El dron ' + maquina + ' no admite iniciar_mision.';
     if (!armado) return 'El dron está desarmado: ármalo en la pestaña Vuelo para enviar la misión.';
-    // Sin fix no se puede saber si el dron está dentro de la geocerca del plan (revisión fase 2, M3)
-    if (!posicion_dron) return 'El dron no tiene fix de GPS: espera a que reporte su posición para comprobar la geocerca.';
+    // Sin fix no se puede saber si el dron está dentro de la geocerca del plan (revisión fase 2, M3). La posición tiene
+    // que ser de la máquina elegida y reciente: una de hace minutos (o de otro dron) no prueba nada (L4-05)
+    if (!posicion_dron || maquina_mapa !== maquina) return 'El dron no tiene fix de GPS: espera a que reporte su posición para comprobar la geocerca.';
+    if (!posicion_vigente(ultima_posicion_ms, Date.now(), tiempo_sin_posicion_ms)) {
+      return 'La posición del dron tiene más de ' + Math.round(tiempo_sin_posicion_ms / 1000) + ' s: espera telemetría con fix para comprobar la geocerca.';
+    }
     if (home && distancia_m(home, posicion_dron) > geocerca_radio_m) {
       return 'El dron está a ' + Math.round(distancia_m(home, posicion_dron)) + ' m del home del plan (máx. ' + geocerca_radio_m + ' m).';
     }
@@ -385,7 +405,8 @@ function iniciar_mapa_vivo(contexto) {
       : guardado ? 'Este plan ya está guardado' : '';
     const motivo = motivo_bloqueo();
     boton_enviar_mision.disabled = Boolean(motivo) || Boolean(envio_pendiente);
-    motivo_envio.textContent = motivo ? motivo : envio_pendiente ? '' : 'Listo para enviar ' + waypoints.length + ' waypoints a ' + contexto.leer_estado().maquina + '.';
+    motivo_envio.textContent = motivo ? motivo : envio_pendiente ? '' : 'Listo para enviar ' + waypoints.length + ' waypoints a '
+      + contexto.leer_estado().maquina + (guardado ? ' (plan #' + plan_guardado.number + ').' : ' (primero se guardará el plan).');
     motivo_envio.classList.toggle('esta_bloqueado', Boolean(motivo));
     if (motivo && envio_pendiente) cancelar_confirmacion();
   }
@@ -397,13 +418,22 @@ function iniciar_mapa_vivo(contexto) {
     confirmacion_mision.hidden = true;
   }
 
-  function pedir_confirmacion() {
+  // Contrato §7: se manda SOLO {plan_number, tipo}; los waypoints, el home y la geocerca los pone la API desde el plan
+  // guardado. Si el plan del editor no está guardado (o cambió), se guarda primero con POST /mission_plans
+  async function pedir_confirmacion() {
     if (motivo_bloqueo()) { refrescar(); return; }
+    if (!plan_esta_guardado()) {
+      await guardar_plan();
+      if (!plan_esta_guardado()) { refrescar(); return; }     // la API lo rechazó: el motivo ya está a la vista
+      if (motivo_bloqueo()) { refrescar(); return; }
+    }
     const { maquina } = contexto.leer_estado();
-    envio_pendiente = { coordinates_list: waypoints.map(punto_limpio), tipo: tipo_elegido(), maquina };
-    const altitud = envio_pendiente.coordinates_list[0].altitude;
-    texto_confirmacion_mision.textContent = '¿Enviar la misión "' + plan_guardado.nombre + '" (' + envio_pendiente.tipo + ', '
-      + envio_pendiente.coordinates_list.length + ' waypoints) a ' + maquina + '? Con el dron armado en tierra, despega'
+    const mision = cuerpo_mision_plan(plan_guardado, tipo_elegido());
+    if (!mision) { refrescar(); return; }
+    envio_pendiente = { mision, maquina, firma: plan_guardado.firma, cantidad: waypoints.length };
+    const altitud = waypoints[0]?.altitude;
+    texto_confirmacion_mision.textContent = '¿Enviar el plan #' + mision.plan_number + ' "' + plan_guardado.nombre + '" (' + mision.tipo + ', '
+      + envio_pendiente.cantidad + ' waypoints) a ' + maquina + '? Con el dron armado en tierra, despega'
       + (es_numero(altitud) ? ' a ' + altitud + ' m' : '') + ' hacia el primer waypoint.';
     confirmacion_mision.hidden = false;
     refrescar();
@@ -416,14 +446,14 @@ function iniciar_mapa_vivo(contexto) {
     cancelar_confirmacion();
     // Se revisa otra vez: algo pudo cambiar mientras se confirmaba (desarmado, enlace caído, otra máquina)
     const motivo = motivo_bloqueo();
-    if (!pendiente || motivo || pendiente.maquina !== contexto.leer_estado().maquina) {
-      mostrar_respuesta_mision(motivo || 'La máquina cambió: vuelve a enviar.', true);
+    const plan_igual = pendiente && plan_esta_guardado() && plan_guardado.firma === pendiente.firma;
+    if (!pendiente || motivo || pendiente.maquina !== contexto.leer_estado().maquina || !plan_igual) {
+      mostrar_respuesta_mision(motivo || (!plan_igual ? 'El plan cambió: vuelve a enviar.' : 'La máquina cambió: vuelve a enviar.'), true);
       refrescar();
       return;
     }
-    const enviado = contexto.enviar_comando('iniciar_mision', {
-      mision: { tipo: pendiente.tipo, coordinates_list: pendiente.coordinates_list },
-    });
+    // Solo el número del plan (y el tipo): la API ignora y ya no acepta coordinates_list del panel
+    const enviado = contexto.enviar_comando('iniciar_mision', { mision: pendiente.mision });
     mostrar_respuesta_mision(enviado ? 'Misión enviada; esperando la respuesta de la API…' : 'Sin enlace con la API: no se envió.', !enviado);
     refrescar();
   }
@@ -434,20 +464,25 @@ function iniciar_mapa_vivo(contexto) {
     respuesta_mision.classList.toggle('esta_error', Boolean(es_error));
   }
 
-  // Respuesta de la API al comando (drone_ws_rt.panel_command): "Enviado a N dron(es)", "Ningún dron conectado"...
-  function respuesta_comando(texto, enviado) {
-    mostrar_respuesta_mision(enviado ? 'API: ' + texto + '. La misión queda registrada en Missions.' : 'API: ' + texto + '.', !enviado);
+  // Respuesta de la API (drone_ws_rt.start_mission): "Enviado a N dron(es)" o el rechazo (plan inexistente o inválido,
+  // sin telemetría reciente, sin fix, fuera de la geocerca, misión demasiado grande para el dron...), explicado
+  function respuesta_comando(texto) {
+    const respuesta = explicar_respuesta_mision(texto);
+    mostrar_respuesta_mision(respuesta.texto, !respuesta.entregada);
+    if (!respuesta.entregada) contexto.registrar('Misión no enviada · ' + respuesta.texto, 'error');
   }
 
   // Eventos de misión del dron (rechazada, waypoint, fin, abortada...)
+  // El dron devuelve mission_number (contrato §7.3): se muestra para distinguir reenvíos
   function evento_mision(mensaje) {
     const evento = typeof mensaje.evento === 'string' ? mensaje.evento : '';
+    const numero = Number.isInteger(mensaje.mission_number) ? ' #' + mensaje.mission_number : '';
     if (evento === 'rechazada') {
       const motivo = typeof mensaje.motivo === 'string' ? mensaje.motivo : 'sin motivo';
-      mostrar_respuesta_mision('El dron rechazó la misión: ' + motivo + '.', true);
-      contexto.registrar('Misión rechazada por el dron: ' + motivo + '.', 'error');
+      mostrar_respuesta_mision('El dron rechazó la misión' + numero + ': ' + motivo + '.', true);
+      contexto.registrar('Misión' + numero + ' rechazada por el dron: ' + motivo + '.', 'error');
     } else if (evento) {
-      mostrar_respuesta_mision('Dron · misión: ' + evento + (Number.isInteger(mensaje.indice) ? ' (waypoint ' + (mensaje.indice + 1) + ')' : '') + '.', evento === 'abortada');
+      mostrar_respuesta_mision('Dron · misión' + numero + ': ' + evento + (Number.isInteger(mensaje.indice) ? ' (waypoint ' + (mensaje.indice + 1) + ')' : '') + '.', evento === 'abortada');
     }
   }
 
@@ -636,8 +671,11 @@ function iniciar_mapa_vivo(contexto) {
   pintar_posicion('Sin GPS');
   crear_mapa_vivo();
   cargar_planes();
-  // La etiqueta "En vivo" caduca si deja de llegar la posición
-  setInterval(() => { if (estado_posicion.classList.contains('esta_en_vivo')) pintar_posicion(null); }, 1000);
+  // La etiqueta "En vivo" caduca si deja de llegar la posición, y con ella el permiso de enviar (motivo_bloqueo)
+  setInterval(() => {
+    if (estado_posicion.classList.contains('esta_en_vivo')) pintar_posicion(null);
+    refrescar();
+  }, 1000);
 
-  return { telemetria, refrescar, respuesta_comando, evento_mision };
+  return { telemetria, refrescar, respuesta_comando, evento_mision, cambiar_maquina };
 }

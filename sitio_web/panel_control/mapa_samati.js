@@ -29,7 +29,10 @@
   const base_mapas = new URL('../mapas/', script_actual.src).href;
   const url_maplibre = base_vendor + 'maplibre-gl@6.18.0/maplibre-gl.mjs';
 
-  const modo_dev = new URLSearchParams(location.search).get('dev') === '1';
+  // ?dev=1 (teselas de tile.openstreetmap.org) solo en local: publicado, un enlace con ?dev=1 le mandaba a OSM la zona
+  // que mira el operador (dron, misiones, alertas) e incumplía su política de uso de teselas
+  const sitio_local = typeof es_sitio_local !== 'undefined' && es_sitio_local === true;
+  const modo_dev = sitio_local && new URLSearchParams(location.search).get('dev') === '1';
   const radio_tierra_m = 6371000;
   const max_puntos_rastro = 300;
   const tiempo_mantener_ms = 600;

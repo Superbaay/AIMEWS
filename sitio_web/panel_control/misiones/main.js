@@ -18,8 +18,10 @@ const tiempo_confirmar_ms = 4000;           // el segundo clic de "Borrar" o "De
 const centro_mapa = { latitude: 21.1619, longitude: -86.8515 };   // Cancún (contrato §3)
 const clave_pestana = 'samati_misiones_pestana';
 
+// Sin sesión (token vencido o borrado) se vuelve al login
 const sesion = leer_sesion();
 if (sesion) iniciar_misiones();
+else salir_del_panel();
 
 function iniciar_misiones() {
   const por_id = (id) => document.getElementById(id);
@@ -208,19 +210,34 @@ function iniciar_misiones() {
     });
   });
 
+  // ===== Pedidos en vuelo =====
+  // Cada recurso numera sus pedidos y solo pinta la respuesta del último: con la API lenta (más de 10 s) o dos clics
+  // seguidos en "Ver en mapa", una respuesta tardía ya no pisa a la nueva
+  const pedidos = { alertas: 0, misiones: 0, zonas: 0, rutas: 0, ruta_mapa: 0 };
+  function nuevo_pedido(recurso) {
+    pedidos[recurso] += 1;
+    return pedidos[recurso];
+  }
+  function pedido_vigente(recurso, numero) {
+    return pedidos[recurso] === numero;
+  }
+
   // ===== Alertas =====
   async function cargar_alertas() {
+    const pedido = nuevo_pedido('alertas');
     try {
       const filtro = filtro_alertas.value ? '?estado=' + filtro_alertas.value : '';
       const [alertas, pendientes] = await Promise.all([
         pedir_api('/alerts' + filtro),
         filtro_alertas.value === 'pendiente' ? null : pedir_api('/alerts?estado=pendiente'),
       ]);
+      if (!pedido_vigente('alertas', pedido)) return;
       const total = (pendientes ?? alertas).length;
       total_pendientes.textContent = String(total);
       total_pendientes.classList.toggle('contador_pestana_activo', total > 0);
       pintar_alertas(alertas);
     } catch (error) {
+      if (!pedido_vigente('alertas', pedido)) return;
       if (error.message !== 'sesion_invalida') {
         estado_alertas.hidden = false;
         estado_alertas.textContent = error.message;
@@ -286,6 +303,11 @@ function iniciar_misiones() {
   // La foto pide token: se baja con fetch y se muestra como blob (un <img src> no manda Authorization)
   async function bajar_foto(numero) {
     const respuesta = await fetch(api_url + '/alerts/' + numero + '/foto', { headers: { Authorization: 'Bearer ' + leer_token() } });
+    // Igual que el resto de peticiones: un 401 es sesión terminada
+    if (respuesta.status === 401) {
+      salir_del_panel();
+      throw new Error('sesion_invalida');
+    }
     if (!respuesta.ok) throw new Error('No se pudo cargar la foto (' + respuesta.status + ').');
     return URL.createObjectURL(await respuesta.blob());
   }
@@ -297,6 +319,7 @@ function iniciar_misiones() {
       imagen_alerta.src = url_foto;
       dialogo_foto.showModal();
     } catch (error) {
+      if (error.message === 'sesion_invalida') return;
       estado_alertas.hidden = false;
       estado_alertas.textContent = error.message;
     }
@@ -372,8 +395,10 @@ function iniciar_misiones() {
   }
 
   async function cargar_zonas() {
+    const pedido = nuevo_pedido('zonas');
     try {
       const zonas = await pedir_api('/mapa/zonas');
+      if (!pedido_vigente('zonas', pedido)) return;
       zonas_actuales = zonas?.type === 'FeatureCollection' && Array.isArray(zonas.features)
         ? zonas : { type: 'FeatureCollection', features: [] };
       const total = zonas_actuales.features.length;
@@ -385,7 +410,7 @@ function iniciar_misiones() {
       // La alerta abierta ya no está pendiente (la atendió alguien más): se avisa en su detalle
       if (alerta_en_detalle && !zona_de(alerta_en_detalle.alerta)) mostrar_alerta_cerrada(alerta_en_detalle.alerta, null);
     } catch (error) {
-      if (error.message !== 'sesion_invalida') resumen_mapa.textContent = error.message;
+      if (pedido_vigente('zonas', pedido) && error.message !== 'sesion_invalida') resumen_mapa.textContent = error.message;
     }
   }
 
@@ -494,6 +519,7 @@ function iniciar_misiones() {
 
   // ===== Ruta dibujada (misión o ruta guardada, solo lectura) =====
   function poner_ruta(ruta, texto) {
+    nuevo_pedido('ruta_mapa');          // una misión pedida antes ya no debe reemplazar esta ruta
     ruta_en_mapa = ruta;
     dibujar_capas();
     marcar_elegidas();
@@ -504,6 +530,7 @@ function iniciar_misiones() {
   }
 
   function quitar_ruta() {
+    nuevo_pedido('ruta_mapa');
     ruta_en_mapa = null;
     dibujar_capas();
     marcar_elegidas();
@@ -516,8 +543,10 @@ function iniciar_misiones() {
 
   // Waypoints de una misión encima de las zonas. detalle: GET /missions/{number} si ya se tiene
   async function mostrar_ruta_mision(numero, { detalle = null, ir_al_mapa = false } = {}) {
+    const pedido = nuevo_pedido('ruta_mapa');
     try {
       const mision = detalle ?? await pedir_api('/missions/' + numero);
+      if (!pedido_vigente('ruta_mapa', pedido)) return;    // ya se pidió otra ruta: esta respuesta llegó tarde
       if (editor.abierto) { avisar_editor_abierto(); return; }
       const waypoints = Array.isArray(mision.waypoints) ? mision.waypoints : [];
       const validos = waypoints.filter(coordenada_valida).length;
@@ -526,7 +555,7 @@ function iniciar_misiones() {
         : 'La misión #' + numero + ' no tiene waypoints guardados.');
       if (ir_al_mapa) llevar_a_la_vista(tarjeta_mapa_alertas);
     } catch (error) {
-      if (error.message !== 'sesion_invalida') { nota_ruta.textContent = error.message; chip_ruta.hidden = false; }
+      if (pedido_vigente('ruta_mapa', pedido) && error.message !== 'sesion_invalida') { nota_ruta.textContent = error.message; chip_ruta.hidden = false; }
     }
   }
 
@@ -541,10 +570,12 @@ function iniciar_misiones() {
 
   // ===== Misiones =====
   async function cargar_misiones() {
+    const pedido = nuevo_pedido('misiones');
     try {
-      pintar_misiones(await pedir_api('/missions?limit=50'));
+      const misiones = await pedir_api('/missions?limit=50');
+      if (pedido_vigente('misiones', pedido)) pintar_misiones(misiones);
     } catch (error) {
-      if (error.message !== 'sesion_invalida') { estado_misiones.hidden = false; estado_misiones.textContent = error.message; }
+      if (pedido_vigente('misiones', pedido) && error.message !== 'sesion_invalida') { estado_misiones.hidden = false; estado_misiones.textContent = error.message; }
     }
   }
 
@@ -633,14 +664,18 @@ function iniciar_misiones() {
   let rutas = [];
 
   async function cargar_rutas() {
+    const pedido = nuevo_pedido('rutas');
+    let respuesta;
     try {
-      rutas = await pedir_con_detalle('/mission_plans?limit=100');
+      respuesta = await pedir_con_detalle('/mission_plans?limit=100');
     } catch (error) {
-      if (error.message === 'sesion_invalida') return;
+      if (!pedido_vigente('rutas', pedido) || error.message === 'sesion_invalida') return;
       estado_rutas.hidden = false;
       estado_rutas.textContent = error.estado === 403 ? 'Tu rol no permite ver rutas.' : error.message;
       return;
     }
+    if (!pedido_vigente('rutas', pedido)) return;
+    rutas = respuesta;
     pintar_rutas();
   }
 
@@ -990,9 +1025,11 @@ function iniciar_misiones() {
   cargar_zonas().then(cargar_alertas);
   cargar_misiones();
   // Se actualiza solo; en una pestaña oculta no se gastan peticiones
+  // Un ciclo no empieza mientras el anterior sigue esperando a la API (con la API lenta se apilaban)
+  let sondeo_en_curso = false;
   setInterval(() => {
-    if (document.hidden) return;
-    cargar_zonas().then(cargar_alertas);
-    cargar_misiones();
+    if (document.hidden || sondeo_en_curso) return;
+    sondeo_en_curso = true;
+    Promise.all([cargar_zonas().then(cargar_alertas), cargar_misiones()]).finally(() => { sondeo_en_curso = false; });
   }, intervalo_actualizacion_ms);
 }

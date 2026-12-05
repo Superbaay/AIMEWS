@@ -1,19 +1,22 @@
 // Panel de control. Depende de ../main.js (api_url, clave_token y el observador de .revelar),
-// de sesion_panel.js (leer_sesion, salir_del_panel, mostrar_datos_sesion, formatear_hora y es_numero)
+// de sesion_panel.js (leer_sesion, salir_del_panel, mostrar_datos_sesion, pedir_api, formatear_hora, es_numero y
+// preferencias), de logica_panel.js (leer_bateria, estado_anillo_carga, rol_con_telemetria, mensaje_de_maquina...)
 // y de enlace_ws.js (crear_enlace_ws)
-// La API expone /ws y espera el token en el primer mensaje: {"token": "..."} (main.py)
+// La API expone /ws y espera el token en el primer mensaje: {"token": "..."} (main.py). /ws solo acepta los roles 4 y
+// O5-1: con otro rol el Home NO abre el socket (antes el 1008 de la API lo sacaba al login a los 1,2 s)
 const ws_url = `${api_url.replace(/^http/, 'ws')}/ws`;
 const metros_por_segundo_a_km_h = 3.6;
 const tiempo_max_sin_senal_ms = 5000;
 const tiempo_max_autoprueba_ms = 30000;
-const voltaje_celda_minimo = 3.0;
-const voltaje_celda_maximo = 4.2;
 const voltaje_celda_bajo = 3.5;
+// La misma preferencia que el selector de Control_dron: la máquina elegida en una página es la de la otra
+const clave_maquina_home = 'samati_dron_maquina';
 
 // ===== Sesión =====
+// Sin sesión (token vencido o borrado) se vuelve al login
 const sesion = leer_sesion();
 if (!sesion) {
-  // salir_del_panel();
+  salir_del_panel();
 } else {
   iniciar_panel();
 }
@@ -28,12 +31,17 @@ function iniciar_panel() {
   const resumen_prueba = document.getElementById('resumen_prueba');
   const filas_prueba = document.querySelectorAll('#lista_prueba [data-componente]');
   const celdas_bateria = document.querySelectorAll('#celdas_bateria .celda_bateria');
+  const anillo_carga = document.getElementById('anillo_carga');
+  const selector_maquina = document.getElementById('selector_maquina_home');
+  const titulo_dron_inicial = titulo_dron.textContent;
+  const tiene_telemetria = rol_con_telemetria(sesion.rol);
 
   const textos_estado_enlace = {
     desconectado: 'Sin conexión con la API',
     conectando: 'Conectando…',
     sin_senal: 'API conectada · Dron sin señal',
     en_linea: 'Dron en línea',
+    sin_permiso: 'Telemetría en vivo: requiere nivel 4',
   };
   const textos_estado_prueba = {
     pendiente: 'Pendiente',
@@ -46,6 +54,10 @@ function iniciar_panel() {
   let ultimo_mensaje_dron_ms = 0;
   let estado_enlace_actual = '';
   let temporizador_autoprueba = null;
+  // Máquina cuyos datos se pintan: con dos drones en línea, sus telemetrías ya no se mezclan
+  let maquina_actual = '';
+  // enlace_ws (null si el rol no tiene acceso a /ws)
+  let enlace = null;
 
   // ===== Datos del usuario =====
   const nombre_usuario = sesion.nombre || 'Usuario';
@@ -78,42 +90,101 @@ function iniciar_panel() {
   }
 
   function refrescar_estado_enlace() {
-    const estado = calcular_estado_enlace(enlace.estado, ultimo_mensaje_dron_ms, Date.now());
+    const sin_permiso = !tiene_telemetria || Boolean(enlace?.sin_permiso);
+    const estado = sin_permiso ? 'sin_permiso' : calcular_estado_enlace(enlace.estado, ultimo_mensaje_dron_ms, Date.now());
     if (estado === estado_enlace_actual) return;
     estado_enlace_actual = estado;
     estado_enlace.className = `estado_enlace estado_enlace_${estado}`;
     estado_enlace_texto.textContent = textos_estado_enlace[estado];
-    const autoprueba_en_curso = boton_autoprueba.classList.contains('esta_cargando');
-    boton_autoprueba.disabled = autoprueba_en_curso || estado !== 'en_linea';
+    refrescar_boton_autoprueba();
   }
 
-  // ===== WebSocket =====
-  // enlace_ws.js manda el token en el primer mensaje, reconecta con espera creciente y sale del panel si la API rechaza la sesión
-  const enlace = crear_enlace_ws({
-    url: ws_url,
-    token: sesion.token,
-    al_conectar: refrescar_estado_enlace,
-    al_abrir: () => {
-      registrar_evento('Conectado a la API. Enviando sesión…');
-      refrescar_estado_enlace();
-    },
-    al_mensaje: procesar_mensaje,
-    al_mensaje_invalido: () => registrar_evento('Se recibió un mensaje con formato inválido.', true),
-    al_cerrar: refrescar_estado_enlace,
-    al_rechazo: () => registrar_evento('La API rechazó la sesión. Redirigiendo…', true),
-    al_reintento: (espera_ms) => registrar_evento(`Conexión cerrada. Reintento en ${Math.round(espera_ms / 1000)} s.`, true),
-  });
+  function refrescar_boton_autoprueba() {
+    const autoprueba_en_curso = boton_autoprueba.classList.contains('esta_cargando');
+    boton_autoprueba.disabled = autoprueba_en_curso || estado_enlace_actual !== 'en_linea' || !maquina_actual;
+    boton_autoprueba.title = estado_enlace_actual === 'sin_permiso' ? 'La autoprueba requiere nivel 4.'
+      : !maquina_actual ? 'Elige una máquina.' : '';
+  }
 
-  // La API (drone_ws_rt) reenvía el comando al dron con manager.send_command y devuelve el mismo mensaje con api_response
+  // ===== Máquinas =====
+  // Lista de la API (rol 4) más las que aparezcan por el /ws. La elegida se guarda en la misma preferencia que Control_dron
+  function agregar_maquina(nombre, texto = nombre) {
+    if (!nombre || [...selector_maquina.options].some((opcion) => opcion.value === nombre)) return;
+    selector_maquina.querySelector('option[value=""]')?.remove();
+    selector_maquina.append(new Option(texto, nombre));
+    selector_maquina.disabled = false;
+  }
+
+  async function cargar_maquinas() {
+    try {
+      const maquinas = await pedir_api('/machine_rt/search_all_machine_rt_not');
+      maquinas.sort((a, b) => a.number - b.number);
+      maquinas.forEach((maquina) => agregar_maquina(maquina.name, `#${String(maquina.number).padStart(2, '0')} · ${maquina.name}`));
+    } catch (error) {
+      if (error.message === 'sesion_invalida') return;
+      registrar_evento(`Máquinas: ${error.message}`, true);
+    }
+    const guardada = leer_preferencia(clave_maquina_home);
+    const opciones = [...selector_maquina.options].map((opcion) => opcion.value).filter(Boolean);
+    if (!maquina_actual && opciones.length) elegir_maquina(opciones.includes(guardada) ? guardada : opciones[0]);
+    if (!opciones.length) selector_maquina.replaceChildren(new Option('Sin máquinas', ''));
+  }
+
+  function elegir_maquina(nombre) {
+    if (nombre === maquina_actual) return;
+    maquina_actual = nombre;
+    selector_maquina.value = nombre;
+    guardar_preferencia(clave_maquina_home, nombre);
+    // Lo pintado era de la máquina anterior
+    ultimo_mensaje_dron_ms = 0;
+    titulo_dron.textContent = titulo_dron_inicial;
+    limpiar_telemetria();
+    if (boton_autoprueba.classList.contains('esta_cargando')) terminar_autoprueba(estados_prueba(), 'Interrumpida al cambiar de máquina');
+    filas_prueba.forEach((fila) => pintar_resultado_prueba(fila.dataset.componente, 'pendiente'));
+    resumen_prueba.textContent = 'Sin ejecutar';
+    registrar_evento(`Máquina del Home: ${nombre}.`);
+    refrescar_estado_enlace();
+    refrescar_boton_autoprueba();
+  }
+
+  selector_maquina.addEventListener('change', () => elegir_maquina(selector_maquina.value));
+
+  // ===== WebSocket =====
+  // enlace_ws.js manda el token en el primer mensaje y reconecta con espera creciente. Si la API cierra con 1008, comprueba
+  // la sesión por HTTP: un token vencido vuelve al login; un rol insuficiente solo apaga la telemetría en vivo
+  function crear_enlace() {
+    return crear_enlace_ws({
+      url: ws_url,
+      token: sesion.token,
+      al_conectar: refrescar_estado_enlace,
+      al_abrir: () => {
+        registrar_evento('Conectado a la API. Enviando sesión…');
+        refrescar_estado_enlace();
+      },
+      al_mensaje: procesar_mensaje,
+      al_mensaje_invalido: () => registrar_evento('Se recibió un mensaje con formato inválido.', true),
+      al_cerrar: refrescar_estado_enlace,
+      al_rechazo: () => registrar_evento('La API cerró el enlace: comprobando la sesión…', true),
+      al_sin_permiso: () => {
+        registrar_evento('Tu rol no tiene acceso a la telemetría en vivo (requiere nivel 4).', true);
+        refrescar_estado_enlace();
+      },
+      al_reintento: (espera_ms) => registrar_evento(`Conexión cerrada. Reintento en ${Math.round(espera_ms / 1000)} s.`, true),
+    });
+  }
+
+  // La API (drone_ws_rt) reenvía el comando al dron elegido con manager.send_command y devuelve el mismo mensaje con
+  // api_response. Siempre con "machine": sin él, la API manda la autoprueba a TODOS los drones (broadcast_actions)
   function enviar_comando(accion) {
-    return enlace.enviar({ tipo: 'comando', action: accion });
+    if (!enlace || !maquina_actual) return false;
+    return enlace.enviar({ tipo: 'comando', action: accion, machine: maquina_actual });
   }
 
   // Mensajes del saludo inicial de la API: {"message": "..."} sin campo tipo
   function procesar_mensaje_api(texto) {
-    if (texto === 'Unauthorized' || texto.startsWith('WebSocket error')) {
-      enlace.marcar_rechazada();
-      registrar_evento(`La API rechazó la sesión: ${texto}`, true);
+    if (texto === 'Unauthorized' || texto === 'Role insuficiente' || texto.startsWith('WebSocket error')) {
+      enlace.marcar_rechazada(texto);
+      registrar_evento(`La API rechazó el enlace: ${texto}`, true);
       return;
     }
     registrar_evento(`API: ${texto}`);
@@ -124,6 +195,12 @@ function iniciar_panel() {
       procesar_mensaje_api(mensaje.message);
       return;
     }
+    // Lo que manda un dron trae "machine": se ofrece en el selector y solo se pinta lo de la máquina elegida
+    if (typeof mensaje.machine === 'string' && mensaje.machine && mensaje.tipo !== 'error') {
+      agregar_maquina(mensaje.machine);
+      if (!maquina_actual) elegir_maquina(mensaje.machine);
+    }
+    if (!mensaje_de_maquina(mensaje, maquina_actual)) return;
     switch (mensaje.tipo) {
       case 'estado_dron':
         ultimo_mensaje_dron_ms = Date.now();
@@ -139,9 +216,16 @@ function iniciar_panel() {
         if (mensaje.resultado) pintar_autoprueba_completa(mensaje.resultado);
         else pintar_resultado_prueba(mensaje.componente, mensaje.estado);
         break;
-      case 'comando':
-        registrar_evento(`Comando ${mensaje.action}: ${mensaje.api_response?.message ?? 'sin respuesta'}`);
+      case 'comando': {
+        const texto = mensaje.api_response?.message ?? 'sin respuesta';
+        registrar_evento(`Comando ${mensaje.action}: ${texto}`, !comando_entregado(texto));
+        // La autoprueba no llegó al dron: se cierra ya en vez de esperar 30 s a que se agote
+        if (mensaje.action === 'iniciar_autoprueba' && !comando_entregado(texto) && boton_autoprueba.classList.contains('esta_cargando')) {
+          filas_prueba.forEach((fila) => pintar_resultado_prueba(fila.dataset.componente, 'sin_respuesta', false));
+          terminar_autoprueba(estados_prueba(), `No entregada: ${texto}`);
+        }
         break;
+      }
       case 'error':
         registrar_evento(mensaje.detalle || 'La API reportó un error.', true);
         break;
@@ -153,13 +237,13 @@ function iniciar_panel() {
 
   // ===== Telemetría =====
   // Los datos tienen la forma del BaseModel sensor_data de la API (base_model_bm.py)
+  // Batería: dron grande (c1..c6 y voltage) o v1m (voltaje total y número de celdas); leer_bateria entiende los dos
   function pintar_telemetria({ batery = {}, gps = {}, lidar_distance = {}, magnetometer = {}, acelerometer_gyroscope = {}, barometer = {} }) {
-    const celdas = [batery.c1, batery.c2, batery.c3, batery.c4, batery.c5, batery.c6];
     ultima_telemetria.textContent = formatear_hora(new Date());
-    escribir_valor('bateria_voltaje', batery.voltage, 1);
-    const carga = estimar_carga(celdas);
-    escribir_valor('bateria_porcentaje', carga, 0);
-    // TODO(human): llenar el anillo de carga (#anillo_carga) con `carga` (0 a 100, o null si no hay celdas válidas)
+    const bateria = leer_bateria(batery);
+    escribir_valor('bateria_voltaje', bateria.voltaje_total, 1);
+    escribir_valor('bateria_porcentaje', bateria.carga, 0);
+    pintar_anillo_carga(bateria.carga);
     escribir_valor('bateria_corriente', batery.current, 1);
     escribir_valor('bateria_temperatura', batery.temperature, 1);
     escribir_valor('imu_cabeceo', acelerometer_gyroscope.pitch_angle, 1);
@@ -185,7 +269,22 @@ function iniciar_panel() {
     escribir_valor('gps_hdop', gps.hdop, 1);
     document.getElementById('gps_fix').textContent = texto_fix_gps(gps);
     escribir_valor('lidar_distancia', lidar_distance.distance, 2);
-    pintar_celdas(celdas);
+    pintar_celdas(bateria.celdas);
+  }
+
+  // Anillo: --carga es un número de 0 a 100 (sin %). Rojo debajo del 20 % (.esta_baja); sin dato, vacío y atenuado (.sin_dato)
+  function pintar_anillo_carga(carga) {
+    const { carga: valor, clase } = estado_anillo_carga(carga);
+    anillo_carga.style.setProperty('--carga', valor);
+    anillo_carga.classList.toggle('esta_baja', clase === 'esta_baja');
+    anillo_carga.classList.toggle('sin_dato', clase === 'sin_dato');
+  }
+
+  // Al cambiar de máquina: todo vuelve a "—" hasta que hable la nueva
+  function limpiar_telemetria() {
+    pintar_telemetria({});
+    ultima_telemetria.textContent = '—';
+    document.getElementById('gps_fix').textContent = '—';
   }
 
   // fix_type del GPS (NMEA GSA): 1 sin fix, 2 = 2D (sin altitud fiable), 3 = 3D
@@ -195,22 +294,12 @@ function iniciar_panel() {
     return gps.fix_type === 3 ? '3D' : gps.fix_type === 2 ? '2D' : 'Fix';
   }
 
-  // batery_6s no trae porcentaje: se estima con el promedio de las celdas entre el mínimo y el máximo de una LiPo.
-  // Es lineal, así que es aproximado (la curva real de descarga es plana en el centro)
-  function estimar_carga(voltajes) {
-    const validos = voltajes.filter(es_numero);
-    if (validos.length === 0) return null;
-    const promedio = validos.reduce((suma, voltaje) => suma + voltaje, 0) / validos.length;
-    const nivel = (promedio - voltaje_celda_minimo) / (voltaje_celda_maximo - voltaje_celda_minimo);
-    return Math.min(1, Math.max(0, nivel)) * 100;
-  }
-
+  // Celdas sueltas: solo el dron grande las manda (el v1m solo da el total; sus celdas quedan en "—")
   function pintar_celdas(voltajes) {
     celdas_bateria.forEach((celda, indice) => {
       const voltaje = voltajes[indice];
       const es_valido = es_numero(voltaje);
-      const rango = voltaje_celda_maximo - voltaje_celda_minimo;
-      const nivel = es_valido ? Math.min(1, Math.max(0, (voltaje - voltaje_celda_minimo) / rango)) : 0;
+      const nivel = es_valido ? carga_por_celda(voltaje) / 100 : 0;
       celda.style.setProperty('--nivel', nivel);
       celda.classList.toggle('celda_bateria_baja', es_valido && voltaje < voltaje_celda_bajo);
       celda.querySelector('.celda_bateria_valor').textContent = es_valido ? voltaje.toFixed(2) : '—';
@@ -218,7 +307,8 @@ function iniciar_panel() {
   }
 
   // ===== Autoprueba =====
-  function pintar_resultado_prueba(componente, estado) {
+  // revisar: false cuando quien llama cierra la autoprueba por su cuenta
+  function pintar_resultado_prueba(componente, estado, revisar = true) {
     const fila = document.querySelector(`#lista_prueba [data-componente="${componente}"]`);
     if (!fila || !textos_estado_prueba[estado]) return;
     const etiqueta = fila.querySelector('.estado_prueba');
@@ -226,7 +316,11 @@ function iniciar_panel() {
     etiqueta.textContent = textos_estado_prueba[estado];
     etiqueta.dataset.estado = estado;
     if (estado === 'falla') registrar_evento(`Autoprueba: falla en ${fila.firstElementChild.textContent}.`, true);
-    revisar_fin_autoprueba();
+    if (revisar) revisar_fin_autoprueba();
+  }
+
+  function estados_prueba() {
+    return [...filas_prueba].map((fila) => fila.querySelector('.estado_prueba').dataset.estado);
   }
 
   // Cada data-componente del HTML coincide con un campo bool de auto_test_machine
@@ -241,20 +335,20 @@ function iniciar_panel() {
     boton_autoprueba.classList.toggle('esta_cargando', en_curso);
     texto_boton_autoprueba.textContent = en_curso ? 'Probando…' : 'Iniciar autoprueba';
     refrescar_estado_enlace();
-    boton_autoprueba.disabled = en_curso || estado_enlace_actual !== 'en_linea';
+    refrescar_boton_autoprueba();
   }
 
   function revisar_fin_autoprueba() {
     if (!boton_autoprueba.classList.contains('esta_cargando')) return;
-    const estados = [...filas_prueba].map((fila) => fila.querySelector('.estado_prueba').dataset.estado);
+    const estados = estados_prueba();
     if (estados.includes('en_curso')) return;
     terminar_autoprueba(estados);
   }
 
-  function terminar_autoprueba(estados) {
+  function terminar_autoprueba(estados, aviso = '') {
     clearTimeout(temporizador_autoprueba);
     const correctos = estados.filter((estado) => estado === 'correcto').length;
-    resumen_prueba.textContent = `${correctos}/${estados.length} correctos · ${formatear_hora(new Date())}`;
+    resumen_prueba.textContent = aviso || `${correctos}/${estados.length} correctos · ${formatear_hora(new Date())}`;
     registrar_evento(`Autoprueba terminada: ${correctos} de ${estados.length} componentes correctos.`, correctos < estados.length);
     establecer_autoprueba_en_curso(false);
   }
@@ -276,6 +370,16 @@ function iniciar_panel() {
 
   // ===== Arranque =====
   registrar_evento(`Sesión iniciada como ${nombre_usuario}.`);
+  pintar_anillo_carga(null);
+  if (!tiene_telemetria) {
+    // Rol 1-3: el Home queda como vista estática; sin socket no hay expulsión ni reintentos
+    selector_maquina.disabled = true;
+    selector_maquina.replaceChildren(new Option('Requiere nivel 4', ''));
+    refrescar_estado_enlace();
+    return;
+  }
+  enlace = crear_enlace();
+  cargar_maquinas();
   enlace.conectar();
   setInterval(refrescar_estado_enlace, 1000);
 }

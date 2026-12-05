@@ -12,8 +12,11 @@ el panel usan "tipo" y la camara "type", por eso reject() la recibe como paramet
 """
 import asyncio
 import json
+import math
+import time
 from fastapi import WebSocket, WebSocketDisconnect, HTTPException, status
-from Library import segurity_bm
+from pymongo.errors import PyMongoError
+from Library import security_bm
 from Library.db_bm import db
 
 auth_timeout_s = 5      # segundos para mandar el primer mensaje con el token
@@ -22,6 +25,46 @@ auth_timeout_s = 5      # segundos para mandar el primer mensaje con el token
 def machine_exists(name: str) -> bool:
     """El token de maquina dura 24 h: comprueba que la maquina siga registrada."""
     return db.machine_rt.user.find_one({"name": name}, {"_id": 1}) is not None
+
+
+machine_watch_s = 5.0   # cada cuánto se revisa el token de un dron o cámara conectados (R3A-01)
+
+
+def token_vencido(token: dict) -> bool:
+    """El "exp" del token ya pasó. Un WebSocket se autentica una vez: sin esto, un socket abierto con
+    un token de 24 h seguía sirviendo días después (auditoría R3A-05)."""
+    exp = token.get("exp")
+    return isinstance(exp, (int, float)) and exp <= time.time()
+
+
+def machine_token_vigente(token: dict) -> bool:
+    """Token de máquina sin vencer y con la token_version de la base. Bloquea (pymongo)."""
+    return not token_vencido(token) and machine_token_current(token)
+
+
+async def vigilar_maquina(token: dict, al_revocar) -> None:
+    """Cada machine_watch_s revisa que el token del dron/cámara conectado siga vigente. Rotar la clave
+    (update_machine_password), borrar la máquina o que venza el token cierra la conexión: antes el
+    socket abierto con la clave filtrada seguía recibiendo comandos y bloqueaba al dron real con
+    "Already connected" (auditoría R3A-01). al_revocar: corrutina sin argumentos que cierra."""
+    while True:
+        await asyncio.sleep(machine_watch_s)
+        try:
+            vigente = await asyncio.to_thread(machine_token_vigente, token)
+        except PyMongoError:
+            continue        # Mongo caído: no se corta a nadie por eso
+        if not vigente:
+            await al_revocar()
+            return
+
+
+def machine_token_current(token: dict) -> bool:
+    """El token de maquina sigue vigente: la maquina existe y su token_version es la del token ("tv").
+    PATCH /machine_rt/update_machine_password sube token_version (auditoria L1-08): los tokens emitidos
+    con la clave vieja dejan de servir en /ws/machine y en la camara. Sin el campo (maquinas y tokens
+    de antes) cuenta como 0. Bloquea (pymongo): se llama con asyncio.to_thread."""
+    guardada = db.machine_rt.user.find_one({"name": token.get("name")}, {"token_version": 1})
+    return guardada is not None and (token.get("tv") or 0) == (guardada.get("token_version") or 0)
 
 
 async def reject(websocket: WebSocket, reason: str, clave_tipo: str):
@@ -58,13 +101,45 @@ async def receive_token(websocket: WebSocket, clave_tipo: str) -> tuple[dict, di
     """
     try:
         token, first = await read_first_message(websocket)
-        return await segurity_bm.verify_token(token), first
+        decoded = await security_bm.verify_token(token)
     except WebSocketDisconnect:
         return None
     #HTTPException: token invalido o vencido; el resto, ver read_first_message
     except (asyncio.TimeoutError, ValueError, KeyError, HTTPException):
         await reject(websocket, "Unauthorized", clave_tipo)
         return None
+    #Token de maquina con token_version vieja (clave rotada): fuera. Mongo caido -> ConnectionFailure,
+    #que main.py convierte en cierre 1013
+    if decoded.get("type") == "machine" and not await asyncio.to_thread(machine_token_current, decoded):
+        await reject(websocket, "Unauthorized", clave_tipo)
+        return None
+    return decoded, first
+
+
+def dumps_strict(message) -> str | None:
+    """JSON estándar (sin NaN ni Infinity, que JSON.parse del navegador no acepta). None si no se puede.
+
+    Auditoría L2-01: json.dumps manda el literal NaN por defecto y el panel tiraba el mensaje entero.
+    """
+    try:
+        return json.dumps(message, allow_nan=False)
+    except (ValueError, TypeError):
+        return None
+
+
+def _finite_float(text: str):
+    value = float(text)
+    return value if math.isfinite(value) else None
+
+
+def loads_finite(text: str):
+    """json.loads que cambia NaN, Infinity, -Infinity y floats desbordados (1e400) por None.
+
+    Lo usa todo lo que llega de un dron: un NaN guardado en Mongo haría fallar (500) cada GET
+    que lo devuelva, porque Starlette serializa con allow_nan=False (auditoría L2-01).
+    Lanza ValueError si el texto no es JSON.
+    """
+    return json.loads(text, parse_constant=lambda _constant: None, parse_float=_finite_float)
 
 
 class single_writer:
@@ -81,6 +156,7 @@ class single_writer:
         self.name = name
         self.events: list[dict] = []
         self.wakeup = asyncio.Event()
+        self.dropped = 0        # eventos que no se pudieron serializar como JSON estándar
 
     def push_event(self, event: dict):
         if len(self.events) < self.max_events:
@@ -89,7 +165,11 @@ class single_writer:
 
     async def flush(self, events: list[dict]):
         for event in events:
-            await self.websocket.send_text(json.dumps(event))
+            text = dumps_strict(event)
+            if text is None:
+                self.dropped += 1
+                continue
+            await self.websocket.send_text(text)
 
     async def sender(self):
         while True:

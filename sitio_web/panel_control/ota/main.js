@@ -5,6 +5,8 @@
 const rol_ota = 'O5-1';
 const tamano_maximo_firmware = 4 * 1024 * 1024;   // partición ota_0/ota_1 del firmware
 const ws_url = `${api_url.replace(/^http/, 'ws')}/ws`;
+// Si el dron no vuelve a hablar en este tiempo, el despliegue se da por perdido y "Desplegar" se habilita otra vez
+const tiempo_max_actualizacion_ms = 5 * 60 * 1000;
 const textos_estado_ota = {
   enviado: 'Orden enviada al dron',
   descargando: 'Descargando e instalando',
@@ -120,15 +122,19 @@ function iniciar_ota() {
     elegir_archivo(e.dataTransfer.files[0]);
   });
 
-  formulario_subir.addEventListener('submit', (evento) => {
+  formulario_subir.addEventListener('submit', async (evento) => {
     evento.preventDefault();
     if (!archivo_elegido) {
       mostrar_error_subir('Primero elige el archivo .bin.');
       return;
     }
+    // Subir firmware con la sesión pide la contraseña (R3A-02: un token robado no instala firmware propio)
+    const password_actual = await pedir_password_confirmacion('Confirma la subida del firmware');
+    if (!password_actual) return;
     con_boton_ocupado(boton_subir, async () => {
       // multipart/form-data: el navegador pone el Content-Type con su boundary, por eso no se fija aquí
       const datos = new FormData();
+      datos.append('password_actual', password_actual);
       datos.append('file', archivo_elegido);
       const notas = texto_opcional(campo_notas);
       if (notas) datos.append('notes', notas);
@@ -174,7 +180,7 @@ function iniciar_ota() {
       fila.querySelector('.insignia_version').textContent = `v${firmware.version}`;
       fila.querySelector('.tarjeta_firmware_nombre').textContent = `#${firmware.number} · ${firmware.project_name}`;
       fila.querySelector('.tarjeta_firmware_detalle').textContent =
-        `${formatear_tamano(firmware.size)} · ${formatear_fecha(firmware.date)} · ${firmware.onwer ?? '—'} · sha256 ${firmware.sha256.slice(0, 12)}`;
+        `${formatear_tamano(firmware.size)} · ${formatear_fecha(firmware.date)} · ${firmware.owner ?? firmware.onwer ?? '—'} · sha256 ${firmware.sha256.slice(0, 12)}`;
       fila.querySelector('.tarjeta_firmware_notas').textContent = firmware.notes ?? '';
       const boton_borrar = fila.querySelector('.tarjeta_firmware_borrar');
       boton_borrar.setAttribute('aria-label', `Eliminar firmware ${firmware.version}`);
@@ -194,9 +200,13 @@ function iniciar_ota() {
 
   async function borrar_firmware(firmware, boton) {
     if (!confirm(`¿Eliminar el firmware v${firmware.version} (#${firmware.number})? El archivo se borra del servidor.`)) return;
+    // Borrar un firmware corta una OTA en curso: la API pide la contraseña en la cabecera (R4A-02)
+    const password_actual = await pedir_password_confirmacion(`Confirma que eliminas el firmware v${firmware.version}`);
+    if (!password_actual) return;
     await con_boton_ocupado(boton, async () => {
       try {
-        await pedir_api(`/ota/number?number=${firmware.number}`, { method: 'DELETE' });
+        await pedir_api(`/ota/number?number=${firmware.number}`,
+          { method: 'DELETE', headers: { 'X-Password-Actual': password_actual } });
         await cargar_firmwares();
       } catch (error) {
         if (error.message !== 'sesion_invalida') estado_lista.textContent = error.message;
@@ -232,16 +242,18 @@ function iniciar_ota() {
     boton_desplegar.disabled = !campo_firmware.value || !campo_dron.value || dron_en_actualizacion !== null;
   }
 
-  formulario_desplegar.addEventListener('submit', (evento) => {
+  formulario_desplegar.addEventListener('submit', async (evento) => {
     evento.preventDefault();
     const firmware = firmwares.find((candidato) => String(candidato.number) === campo_firmware.value);
     const maquina = campo_dron.value;
     if (!firmware || !maquina) return;
     if (!confirm(`¿Actualizar ${maquina} a la versión ${firmware.version}? El dron se reiniciará al terminar.`)) return;
+    const password_actual = await pedir_password_confirmacion(`Confirma la actualización de ${maquina}`);
+    if (!password_actual) return;
     con_boton_ocupado(boton_desplegar, async () => {
       try {
-        await enviar_json('/ota/deploy', 'POST', { number: firmware.number, machine: maquina });
-        dron_en_actualizacion = maquina;
+        await enviar_json('/ota/deploy', 'POST', { number: firmware.number, machine: maquina, password_actual });
+        empezar_actualizacion(maquina);
         mostrar_resultado(nota_desplegar, '');
         registro_ota.replaceChildren();
         pintar_progreso('enviado', 0);
@@ -265,10 +277,39 @@ function iniciar_ota() {
     }
   }
 
+  // dron_en_actualizacion bloquea "Desplegar". Antes nunca caducaba: si el dron se desconectaba a media descarga o el
+  // bootloader hacía rollback sin mandar "confirmado", el botón quedaba deshabilitado hasta recargar la página
+  let temporizador_actualizacion = null;
+
+  function empezar_actualizacion(maquina) {
+    dron_en_actualizacion = maquina;
+    reiniciar_temporizador_actualizacion();
+  }
+
+  // Cada avance del dron renueva el plazo
+  function reiniciar_temporizador_actualizacion() {
+    clearTimeout(temporizador_actualizacion);
+    temporizador_actualizacion = setTimeout(() => {
+      if (!dron_en_actualizacion) return;
+      registrar(`${dron_en_actualizacion}: sin respuesta en ${tiempo_max_actualizacion_ms / 60000} min. Revisa el dron; ya puedes volver a desplegar.`, true);
+      pintar_progreso('error');
+      progreso_ota_estado.textContent = 'Sin respuesta del dron';
+      terminar_actualizacion();
+    }, tiempo_max_actualizacion_ms);
+  }
+
+  function terminar_actualizacion() {
+    clearTimeout(temporizador_actualizacion);
+    temporizador_actualizacion = null;
+    dron_en_actualizacion = null;
+    refrescar_boton_desplegar();
+  }
+
   // ===== WebSocket: avance en vivo =====
   function procesar_ota(mensaje) {
     if (dron_en_actualizacion && mensaje.machine !== dron_en_actualizacion) return;
     const { estado, porcentaje, version, detalle } = mensaje;
+    if (dron_en_actualizacion && estado !== 'confirmado' && estado !== 'error') reiniciar_temporizador_actualizacion();
     if (estado === 'descargando') {
       pintar_progreso(estado, porcentaje ?? 0);
       registrar(`${mensaje.machine}: descargando v${version} · ${porcentaje ?? 0} %`);
@@ -278,13 +319,12 @@ function iniciar_ota() {
     } else if (estado === 'confirmado') {
       pintar_progreso(estado, 100);
       registrar(`${mensaje.machine}: arrancó con v${version} y se conectó a la API. Listo.`);
-      dron_en_actualizacion = null;
+      terminar_actualizacion();
       cargar_drones();
     } else if (estado === 'error') {
       pintar_progreso(estado);
       registrar(`${mensaje.machine}: ${detalle ?? 'error'}`, true);
-      dron_en_actualizacion = null;
-      refrescar_boton_desplegar();
+      terminar_actualizacion();
     } else if (estado === 'enviado') {
       registrar(`${mensaje.from ?? 'Panel'} mandó v${version} a ${mensaje.machine}`);
     }
@@ -295,7 +335,7 @@ function iniciar_ota() {
     token: sesion.token,
     al_mensaje(mensaje) {
       if (!mensaje.tipo && typeof mensaje.message === 'string') {
-        if (mensaje.message === 'Unauthorized' || mensaje.message.startsWith('WebSocket error')) enlace.marcar_rechazada();
+        if (mensaje.message === 'Unauthorized' || mensaje.message === 'Role insuficiente' || mensaje.message.startsWith('WebSocket error')) enlace.marcar_rechazada(mensaje.message);
         return;
       }
       if (mensaje.tipo === 'ota') procesar_ota(mensaje);
@@ -304,7 +344,16 @@ function iniciar_ota() {
         cargar_drones();
         if (mensaje.machine === dron_en_actualizacion) registrar(`${mensaje.machine} reconectado con v${mensaje.version}`);
       }
-      if (mensaje.tipo === 'error' && mensaje.machine) cargar_drones();
+      if (mensaje.tipo === 'error' && mensaje.machine) {
+        // El dron que se estaba actualizando se desconectó: la descarga se cortó (si es el reinicio tras "instalado",
+        // su estado_dron al volver lo dice y "confirmado" llega igual)
+        if (mensaje.machine === dron_en_actualizacion && progreso_ota_estado.textContent !== textos_estado_ota.instalado) {
+          registrar(`${mensaje.machine}: ${mensaje.detalle ?? 'se desconectó'} durante la actualización.`, true);
+          pintar_progreso('error');
+          terminar_actualizacion();
+        }
+        cargar_drones();
+      }
     },
   });
   enlace.conectar();

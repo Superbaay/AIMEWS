@@ -41,7 +41,8 @@ def auth(token):
 
 def subir(cliente, datos, token=None, nombre="fw.bin"):
     return cliente.post("/ota/upload", headers=auth(token or token_usuario()),
-                        files={"file": (nombre, datos, "application/octet-stream")}, data={"notes": "prueba"})
+                        files={"file": (nombre, datos, "application/octet-stream")},
+                        data={"notes": "prueba", "password_actual": "clave-panel-123"})
 
 
 def test_subir_lee_version_del_binario(cliente):
@@ -75,7 +76,7 @@ def test_solo_o5_administra(cliente, rol, tipo):
     token = token_usuario(rol=rol, tipo=tipo)
     assert subir(cliente, imagen_falsa(), token=token).status_code == 403
     assert cliente.get("/ota/all", headers=auth(token)).status_code == 403
-    assert cliente.post("/ota/deploy", headers=auth(token), json={"number": 1, "machine": "x"}).status_code == 403
+    assert cliente.post("/ota/deploy", headers=auth(token), json={"password_actual": "clave-panel-123", "number": 1, "machine": "x"}).status_code == 403
 
 
 def test_desplegar_y_descargar(cliente, token_maquina):
@@ -84,14 +85,17 @@ def test_desplegar_y_descargar(cliente, token_maquina):
 
     #Un dron que no declara "ota" (firmware viejo) no recibe nada
     with conectar_dron(cliente, token_maquina, acciones=None):
-        respuesta = cliente.post("/ota/deploy", headers=auth(panel), json={"number": numero, "machine": nombre_maquina})
+        respuesta = cliente.post("/ota/deploy", headers=auth(panel), json={"password_actual": "clave-panel-123", "number": numero, "machine": nombre_maquina})
         assert respuesta.status_code == 409
 
     with conectar_panel(cliente, panel) as ws_panel, \
             conectar_dron(cliente, token_maquina, acciones=("iniciar_autoprueba", "cero_altura", "ota")) as ws_dron:
-        respuesta = cliente.post("/ota/deploy", headers=auth(panel), json={"number": numero, "machine": nombre_maquina})
+        respuesta = cliente.post("/ota/deploy", headers=auth(panel), json={"password_actual": "clave-panel-123", "number": numero, "machine": nombre_maquina})
         assert respuesta.status_code == 200, respuesta.text
         orden = ws_dron.receive_json()
+        from Routers_BM.ota_rt import ota_collection
+        sha = orden.pop("sha256", None)
+        assert sha == ota_collection.find_one({"number": numero})["sha256"]   # el dron verifica la imagen con él
         assert orden == {"tipo": "comando", "action": "ota", "url": f"/ota/firmware/{numero}",
                          "version": "2.0.0", "size": 4096, "from": "piloto_prueba"}
         assert len(str(orden)) < 512   # el lector del firmware no acepta mensajes más largos
@@ -111,19 +115,21 @@ def test_descarga_exige_maquina_u_o5(cliente):
     numero = subir(cliente, imagen_falsa()).json()["number"]
     assert cliente.get(f"/ota/firmware/{numero}").status_code == 401
     assert cliente.get(f"/ota/firmware/{numero}", headers=auth(token_usuario(rol="4"))).status_code == 403
-    assert cliente.get(f"/ota/firmware/{numero}", headers=auth(token_usuario())).status_code == 200
+    #Un O5-1 con JWT confirma su contraseña para bajar el .bin (R4A-01)
+    assert cliente.get(f"/ota/firmware/{numero}", headers=auth(token_usuario())).status_code == 422
+    assert cliente.get(f"/ota/firmware/{numero}", headers={**auth(token_usuario()), "X-Password-Actual": "clave-panel-123"}).status_code == 200
 
 
 def test_desplegar_a_dron_desconectado(cliente):
     numero = subir(cliente, imagen_falsa()).json()["number"]
-    respuesta = cliente.post("/ota/deploy", headers=auth(token_usuario()), json={"number": numero, "machine": "no_existe"})
+    respuesta = cliente.post("/ota/deploy", headers=auth(token_usuario()), json={"password_actual": "clave-panel-123", "number": numero, "machine": "no_existe"})
     assert respuesta.status_code == 409
 
 
 def test_borrar_no_reutiliza_numero(cliente, tmp_path):
     primero = subir(cliente, imagen_falsa()).json()["number"]
-    assert cliente.delete(f"/ota/number?number={primero}", headers=auth(token_usuario())).status_code == 200
-    assert cliente.get(f"/ota/firmware/{primero}", headers=auth(token_usuario())).status_code == 404
+    assert cliente.delete(f"/ota/number?number={primero}", headers={**auth(token_usuario()), "X-Password-Actual": "clave-panel-123"}).status_code == 200
+    assert cliente.get(f"/ota/firmware/{primero}", headers={**auth(token_usuario()), "X-Password-Actual": "clave-panel-123"}).status_code == 404
     segundo = subir(cliente, imagen_falsa()).json()["number"]
     assert segundo > primero
     assert len(list(tmp_path.glob("*.bin"))) >= 1
@@ -134,7 +140,7 @@ def test_clave_ota_para_el_script(cliente, token_maquina):
     clave = {"X-OTA-Key": ota_rt.clave_ota}
     assert ota_rt.ruta_clave_ota.name == "clave_ota.txt"   # nunca API/ota_deploy_key.txt en pruebas
     respuesta = cliente.post("/ota/upload", headers=clave, files={"file": ("fw.bin", imagen_falsa("3.0.0"))})
-    assert respuesta.status_code == 201 and respuesta.json()["onwer"] == "clave_ota"
+    assert respuesta.status_code == 201 and respuesta.json()["owner"] == "clave_ota"
     numero = respuesta.json()["number"]
     assert cliente.get("/ota/all", headers={"X-OTA-Key": "mala"}).status_code == 401
     assert cliente.get("/ota/status?machine=nadie", headers=clave).json()["connected"] is False

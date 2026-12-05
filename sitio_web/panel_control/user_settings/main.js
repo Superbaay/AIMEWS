@@ -1,6 +1,6 @@
 // Gestión de usuarios. Depende de ../../main.js (api_url, clave_token y el observador de .revelar)
 // y de ../sesion_panel.js (sesión, pedir_api, enviar_json, fechas y utilidades de formulario).
-// La jerarquía replica la de la API (segurity_bm.py): O5-1 > 4 > 3 > 2 > 1. La API es quien la hace cumplir;
+// La jerarquía replica la de la API (security_bm.py): O5-1 > 4 > 3 > 2 > 1. La API es quien la hace cumplir;
 // aquí solo sirve para no mostrar opciones que la API rechazaría.
 const rol_administrador = 'O5-1';
 const rol_por_defecto = '1'; // un usuario nuevo empieza con el menor privilegio
@@ -33,12 +33,14 @@ function puede_asignar(rol_propio, rol) {
   const rango_propio = rango_de(rol_propio);
   return rango_propio === rango_maximo || rango_por_rol[rol] < rango_propio;
 }
-const patron_nombre_usuario = /^[A-Za-z0-9_.-]{3,32}$/;
+// Igual que API/Library/base_model_bm.py patron_nombre (3 a 40)
+const patron_nombre_usuario = /^[A-Za-z0-9_.-]{3,40}$/;
 const largo_minimo_contrasena = 8;
 
 const sesion = leer_sesion();
+// Sin sesión (token vencido o borrado) se vuelve al login
 if (!sesion) {
-  // salir_del_panel();
+  salir_del_panel();
 } else {
   iniciar_usuarios();
 }
@@ -76,6 +78,8 @@ function iniciar_usuarios() {
   const boton_cambiar_rol = document.getElementById('boton_cambiar_rol');
   const nota_rol = document.getElementById('nota_rol');
   const formulario_contrasena = document.getElementById('formulario_contrasena');
+  const bloque_password_actual = document.getElementById('bloque_password_actual');
+  const campo_password_actual = document.getElementById('campo_password_actual');
   const campo_contrasena_editar = document.getElementById('campo_contrasena_editar');
   const boton_cambiar_contrasena = document.getElementById('boton_cambiar_contrasena');
   const nota_contrasena = document.getElementById('nota_contrasena');
@@ -124,12 +128,52 @@ function iniciar_usuarios() {
     selector.value = rol_actual || rol_por_defecto;
   }
 
-  // phone_number es int en el BaseModel user: se quitan espacios, guiones y paréntesis
+  // phone_number es texto en la API (base_model_bm.validar_telefono_nuevo): se quitan espacios, guiones, puntos y
+  // paréntesis y se manda como string (un Number perdía el '+' y los ceros a la izquierda)
   function leer_telefono(campo) {
-    const digitos = campo.value.replace(/[\s()-]/g, '');
-    if (!digitos) return null;
-    if (!/^\d{7,15}$/.test(digitos)) throw new Error('El teléfono debe tener entre 7 y 15 dígitos.');
-    return Number(digitos);
+    const limpio = campo.value.replace(/[\s().-]/g, '');
+    if (!limpio) return null;
+    if (!/^\+?\d{7,15}$/.test(limpio)) throw new Error("El teléfono debe tener de 7 a 15 dígitos (con '+' opcional al inicio).");
+    return limpio;
+  }
+
+  // Mismas reglas que API/Routers_BM/user_rt.py: cuándo hay que confirmar con la contraseña propia
+  // Desde la auditoría R2A-01: todo cambio de contraseña la pide (también un O5-1 reseteando a otros), y el
+  // rol la pide al tocar a un O5-1 o al ascender a alguien a O5-1
+  const accion_pide_password = {
+    contrasena: () => true,
+    // R4A-06: todo cambio de rol la pide
+    rol: () => true,
+    // R3A-04: borrar cualquier cuenta la pide, y editar el perfil de OTRO O5-1 también
+    eliminar: () => true,
+    perfil: (usuario) => !es_cuenta_propia(usuario) && usuario.role === rol_administrador,
+  };
+
+  // Devuelve la contraseña actual si la acción la pide (o undefined); lanza Error si falta
+  function leer_password_actual(accion, usuario) {
+    if (!accion_pide_password[accion](usuario)) return undefined;
+    const valor = campo_password_actual.value;
+    if (!valor) {
+      campo_password_actual.classList.add('campo_entrada_invalido');
+      campo_password_actual.focus();
+      throw new Error('Escribe tu contraseña actual para confirmar.');
+    }
+    campo_password_actual.classList.remove('campo_entrada_invalido');
+    // Se vacía en cuanto se lee (R4A-10): si quedaba escrita, quien usara el panel después borraba
+    // o cambiaba cuentas sin conocerla. Si la API rechaza la acción, se vuelve a escribir
+    campo_password_actual.value = '';
+    return valor;
+  }
+
+  function leer_password_alta() {
+    const campo = document.getElementById('campo_password_alta');
+    if (!campo.value) {
+      campo.classList.add('campo_entrada_invalido');
+      throw new Error('Escribe tu contraseña actual para confirmar el alta.');
+    }
+    const valor = campo.value;
+    campo.value = '';          // R4A-10: no queda escrita en el formulario
+    return valor;
   }
 
   function leer_correo(campo) {
@@ -164,6 +208,8 @@ function iniciar_usuarios() {
     formulario_contrasena.hidden = !gestionable;
     formulario_rol.hidden = !gestionable || propia;
     bloque_eliminar_usuario.hidden = !gestionable || propia;
+    // El campo de contraseña actual aparece si alguna acción visible la va a pedir
+    bloque_password_actual.hidden = !gestionable || !Object.values(accion_pide_password).some((pide) => pide(usuario));
   }
 
   // ===== Lista =====
@@ -236,17 +282,21 @@ function iniciar_usuarios() {
     campo_correo_editar.value = usuario.email ?? '';
     campo_contrasena_editar.value = '';
     llenar_selector_rol(campo_rol_editar, usuario.role);
+    campo_password_actual.value = '';      // R4A-10: la contraseña escrita para otro usuario no se arrastra
     [nota_perfil, nota_rol, nota_contrasena, nota_eliminar].forEach((nota) => mostrar_resultado(nota, ''));
     aplicar_restricciones();
     formulario_nuevo_usuario.hidden = true;
     vista_editar_usuario.hidden = false;
   }
 
+  // POST /user es solo para O5-1 (API/main.py): a los demás roles no se les muestra el alta (R2A-08)
+  const puede_dar_alta = sesion.rol === rol_administrador;
   function mostrar_alta() {
     usuario_seleccionado = null;
     marcar_seleccionado(null);
     vista_editar_usuario.hidden = true;
-    formulario_nuevo_usuario.hidden = false;
+    formulario_nuevo_usuario.hidden = !puede_dar_alta;
+    document.getElementById('nota_sin_alta').hidden = puede_dar_alta;
   }
 
   // ===== Eventos =====
@@ -278,7 +328,7 @@ function iniciar_usuarios() {
     try {
       if (!patron_nombre_usuario.test(nombre)) {
         campo_usuario_nuevo.classList.add('campo_entrada_invalido');
-        throw new Error('El usuario debe tener de 3 a 32 caracteres: letras, números, punto, guion o guion bajo.');
+        throw new Error('El usuario debe tener de 3 a 40 caracteres: letras, números, punto, guion o guion bajo.');
       }
       if (usuarios.some((usuario) => usuario.name === nombre)) {
         campo_usuario_nuevo.classList.add('campo_entrada_invalido');
@@ -296,6 +346,8 @@ function iniciar_usuarios() {
         email: leer_correo(campo_correo_nuevo),
         phone_number: leer_telefono(campo_telefono_nuevo),
         date: new Date().toISOString(),
+        // R2A-01: toda alta se confirma con la contraseña de quien la hace
+        password_actual: leer_password_alta(),
       };
     } catch (error) {
       mostrar_error_alta(error.message);
@@ -329,6 +381,7 @@ function iniciar_usuarios() {
         company: texto_opcional(campo_empresa_editar),
         email: leer_correo(campo_correo_editar),
         phone_number: leer_telefono(campo_telefono_editar),
+        password_actual: leer_password_actual('perfil', usuario),
       };
     } catch (error) {
       mostrar_resultado(nota_perfil, error.message, true);
@@ -359,9 +412,13 @@ function iniciar_usuarios() {
     if (rol_nuevo === rol_administrador
       && !window.confirm(`${usuario.name} tendrá acceso total, incluida la administración de usuarios. ¿Continuar?`)) return;
 
+    let password_actual;
+    try { password_actual = leer_password_actual('rol', usuario); } catch (error) { mostrar_resultado(nota_rol, error.message, true); return; }
+
     await con_boton_ocupado(boton_cambiar_rol, async () => {
       try {
-        await enviar_json('/user/update_user_role', 'PATCH', { name: usuario.name, role: rol_nuevo });
+        await enviar_json('/user/update_user_role', 'PATCH', { name: usuario.name, role: rol_nuevo, password_actual });
+        campo_password_actual.value = '';
         await cargar_usuarios(usuario.name);
         mostrar_resultado(nota_rol, `Rol cambiado a ${nombre_rol(rol_nuevo)}.`);
       } catch (error) {
@@ -381,10 +438,17 @@ function iniciar_usuarios() {
       return;
     }
 
+    let password_actual;
+    try { password_actual = leer_password_actual('contrasena', usuario); } catch (error) { mostrar_resultado(nota_contrasena, error.message, true); return; }
+
     await con_boton_ocupado(boton_cambiar_contrasena, async () => {
       try {
-        await enviar_json('/user/update_user_password', 'PATCH', { name: usuario.name, password: contrasena });
+        const respuesta = await enviar_json('/user/update_user_password', 'PATCH',
+          { name: usuario.name, password: contrasena, password_actual });
+        // Cambiar la propia invalida el token de esta sesión: la API devuelve uno nuevo
+        if (es_cuenta_propia(usuario) && typeof respuesta?.token === 'string') reemplazar_token(respuesta.token);
         campo_contrasena_editar.value = '';
+        campo_password_actual.value = '';
         mostrar_resultado(nota_contrasena, 'Contraseña actualizada.');
       } catch (error) {
         if (error.message === 'sesion_invalida') return;
@@ -396,11 +460,14 @@ function iniciar_usuarios() {
   boton_eliminar_usuario.addEventListener('click', async () => {
     const usuario = usuario_seleccionado;
     if (es_cuenta_propia(usuario)) return;
+    let password_actual;
+    try { password_actual = leer_password_actual('eliminar', usuario); } catch (error) { mostrar_resultado(nota_eliminar, error.message, true); return; }
     if (!window.confirm(`¿Eliminar a ${usuario.name}? Perderá el acceso de inmediato.`)) return;
 
     await con_boton_ocupado(boton_eliminar_usuario, async () => {
       try {
-        await enviar_json('/user/delete_user', 'DELETE', { name: usuario.name });
+        await enviar_json('/user/delete_user', 'DELETE', { name: usuario.name, password_actual });
+        campo_password_actual.value = '';
         mostrar_alta();
         await cargar_usuarios();
       } catch (error) {
@@ -411,5 +478,7 @@ function iniciar_usuarios() {
   });
 
   // ===== Arranque =====
+  // Sin usuario elegido se ve el alta, y solo si es O5-1 (R3A-06: antes el formulario venía visible en el HTML)
+  mostrar_alta();
   cargar_usuarios();
 }

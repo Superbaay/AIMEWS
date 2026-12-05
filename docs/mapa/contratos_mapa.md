@@ -170,3 +170,81 @@ de vuelo; si no hay rumbo, el marcador va sin rotar.
 | E mapa_alertas | `panel_control/misiones/` | resto |
 | F e2e | `SAMATI_simulador/pruebas/` | resto |
 | R revisor | `docs/mapa/revision_faseN.md` | todo |
+
+
+## 7. Geocerca en iniciar_mision (corrección B1b, auditoría R1 L2-02/L2-03/L2-12, pendiente P1; 4-dic-2026)
+
+Implementado en `API/Routers_BM/drone_ws_rt.py` (`check_mision`, `start_mission`, `load_plan`,
+`check_drone_position`) y `API/Library/misiones_bm.py`. Pruebas: `API/tests/test_auditoria_ws_misiones.py`.
+
+### 7.1 Panel -> API (WebSocket `/ws`)
+```json
+{"tipo":"comando","action":"iniciar_mision","machine":"kanan_01","mision":{"plan_number":12,"tipo":"inundado"}}
+```
+- La clave de la acción es `"action"` (como en todos los comandos); `"accion"` se acepta como sinónimo.
+- `tipo` ∈ `seco | inundado` (por defecto `seco`). También vale `"tipo_mision"` dentro de `mision` o junto a ella.
+- `plan_number`: entero ≥ 1 de un plan guardado con `POST /mission_plans` (§2.2). Los `coordinates_list`
+  que mande el cliente **se ignoran**: los waypoints salen del plan guardado.
+- Sin `plan_number` solo se acepta el modo banco `{"mision":{"demostracion":true}}` **sin** `coordinates_list`
+  (y sin geocerca: no exige GPS). Cualquier otra forma, o `plan_number` junto con `demostracion`, o sin `mision`
+  → `api_response.message = "Invalid fields: ..."` y no se manda nada al dron.
+
+### 7.2 Lo que revisa la API (en este orden)
+1. El dron está conectado y declaró `iniciar_mision` en `estado_dron.acciones` (si no: `"Ningún dron conectado"` /
+   `"El dron X no admite iniciar_mision"`).
+2. El plan existe en `mission_plans` (`"Invalid fields: mission plan N not found"`) y vuelve a pasar
+   `mapa_bm.validar_plan(home, coordinates_list)` (`"Invalid fields: mission plan N is not valid: <primer error> (+k more)"`).
+3. La última telemetría del dron tiene a lo más **5 s** (`drone_ws_rt.telemetry_max_age_s`), trae
+   `datos.gps.fix == true` con `latitude`/`longitude` válidas, y el dron está a ≤ `geocerca_radio_m` del home
+   del plan (haversine). Mensajes: `no recent telemetry from X`, `X has no GPS fix`, `X is D m from the plan home (max 8000 m)`.
+4. El comando completo cabe en lo que lee el dron (ver 7.4): `"Invalid fields: mission too large for X (N B > L B) ..."`.
+5. La misión se registra en `missions` (estado `enviada`, con `plan_number`, `home` y `waypoints`) **antes** de mandarla.
+   Si al final no llegó a ningún dron queda `no_entregada` y el panel recibe `"Ningún dron conectado"`.
+   Mongo caído → `"Base de datos no disponible"` y no se manda nada.
+
+### 7.3 API -> dron
+```json
+{"tipo":"comando","action":"iniciar_mision","from":"<usuario>",
+ "mision":{"mission_number":41,"plan_number":12,"tipo":"inundado",
+           "home":{"latitude":21.16,"longitude":-86.85},"geocerca_m":8000,"altura_max_m":122,
+           "coordinates_list":[{"latitude":21.161,"longitude":-86.851,"altitude":12}, "…"]}}
+```
+Modo banco: `"mision":{"mission_number":42,"tipo":"seco","demostracion":true,"geocerca_m":8000,"altura_max_m":122}`.
+`home` usa `latitude`/`longitude` (como `coordinates_list`). Valores reales de `mapa_bm`: `geocerca_radio_m = 8000` m,
+`altura_max_m = 122` m (NOM-107), 3–50 waypoints. `"tipo":"comando"` sigue siendo la primera clave.
+
+**El dron debe** (firmware y simulador):
+- Devolver `"mission_number"` en cada evento `{"tipo":"mision",...}` de esa misión (`iniciada`, `waypoint`,
+  `medicion`, `alerta`, `fin`, `abortada`, `rechazada`). Sin él la API usa la misión activa más reciente
+  (en_curso, luego enviada), que es ambiguo si hubo reenvíos.
+- Mandar `{"evento":"iniciada","mission_number":M}` al aceptarla o `{"evento":"rechazada","mission_number":M,"motivo":...}`.
+- Aplicar a bordo `geocerca_m` respecto a `home` y `altura_max_m` (defensa en profundidad: la API ya validó, pero
+  el dron debe abortar si sale de la geocerca en vuelo).
+
+### 7.4 Tamaño máximo del mensaje (L2-12)
+- `estado_dron` puede declarar `"max_mensaje": <bytes>` (256–8192). Sin él la API asume **1024 B**
+  (`TAM_MENSAJE_MAX` de `enbedded/Dron/main/enlace_api.c`) y rechaza cualquier comando más grande en vez de mandarlo.
+- Medido (peor caso: coordenadas de 7 decimales, altitude con decimal, usuario de 32 caracteres):
+  10 waypoints = 1022 B, 11 = 1094 B, 20 = 1742 B, **50 = 3902 B**. Con 1024 B solo caben ~10 waypoints.
+- **Para el corrector del firmware:** subir `TAM_MENSAJE_MAX` a **4096** (50 waypoints caben en 3902 B) y declarar
+  `"max_mensaje":4096` en `estado_dron`. **Para el simulador:** declarar `"max_mensaje"` (acepta 8000 B).
+
+### 7.4b Rango de altitud de waypoint (R3A-07)
+- `estado_dron` puede declarar `"altitud_waypoint_m": [mín, máx]` (m sobre el despegue, 0 ≤ mín < máx ≤ altura_max_m).
+  Con él, `iniciar_mision` rechaza el plan antes de crear la misión:
+  `"Invalid fields: waypoint N altitude A m is outside the mín-máx m that X accepts ..."`. Sin él (firmware v1m), solo vale
+  el límite del plan (0 < altitude ≤ 122 m). El simulador declara `[3, 11]` (ALT_WAYPOINT_M: mantiene la altura con el
+  LiDAR, que llega a 12 m). El panel propone 10 m por defecto (plan_mision.js).
+- Igual con la distancia (R4A-07): `"distancia_max_m": D` (0 < D ≤ geocerca, 8000 m), medida desde el despegue (la
+  posición GPS del dron al pedir la misión; sin GPS, el home del plan). Un waypoint más lejos se rechaza antes de crear
+  la misión. El simulador declara 1000 (DIST_MAX_WAYPOINT_M, medido desde su despegue).
+
+### 7.5 Estados de una misión (L2-03)
+`enviada` → (`iniciada` | primer `waypoint`/`medicion`/`alerta`) → `en_curso` → `terminada` | `abortada`;
+`enviada` → `rechazada` | `no_entregada`; una misión abierta pasa a `interrumpida` solo cuando otra del mismo dron
+arranca de verdad (nunca al enviar). `fin`/`abortada` repetidos o tardíos se ignoran; una medición o alerta tardía
+se pega a la misión que cerró hace < 300 s. Una alerta por (`mission_number`, `indice`).
+
+### 7.6 Pendiente para el panel (sitio_web, otro agente)
+`Control_dron/mapa_vivo.js` (`confirmar_envio`) hoy manda `mision: {tipo, coordinates_list}`, que ahora se rechaza:
+debe mandar `mision: {plan_number: plan_guardado.number, tipo}`.

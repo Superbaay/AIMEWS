@@ -1,6 +1,7 @@
 // Control del dron. Depende de ../../main.js (api_url, clave_token y el observador de .revelar),
 // de ../sesion_panel.js (leer_sesion, salir_del_panel, mostrar_datos_sesion, pedir_api, formatear_hora, es_numero,
-// leer_preferencia y guardar_preferencia) y de ../enlace_ws.js (crear_enlace_ws).
+// leer_preferencia y guardar_preferencia), de ../logica_panel.js (leer_bateria, comando_entregado, rechazo_reintentable,
+// es_aviso_desconexion, motivo_no_cambiar_maquina) y de ../enlace_ws.js (crear_enlace_ws).
 // Pestaña Mapa (marcador en vivo y plan de misión): mapa_vivo.js, que se arranca con iniciar_mapa_vivo() al final
 // de iniciar_control() y recibe la telemetría, la respuesta a iniciar_mision y los eventos "mision" de esta página.
 //
@@ -38,8 +39,11 @@ const tiempo_max_sin_senal_ms = 5000;
 const maximo_registro = 80;
 const metros_por_segundo_a_km_h = 3.6;
 const pixeles_por_grado_cabeceo = 2.4;
-const voltaje_celda_minimo = 3.0;
-const voltaje_celda_maximo = 4.2;
+// PARO y desarmado: solo se dan por hechos cuando la API (y el v1m con su estado) los confirma
+const tiempo_respuesta_api_ms = 1500;    // sin respuesta de la API en este tiempo: aviso visible y reintento
+const tiempo_estado_dron_ms = 3000;      // v1m: tras "Enviado a", su estado_dron debe dejar de decir ARMADO
+const reintentos_comando_critico = 3;
+const tiempo_confirmar_mando_ms = 3000;  // Armar y Despegar piden un segundo clic antes de que pase este tiempo
 
 // Ejes del dron grande y del simulador; si el dron responde "pid" con otros ejes, mandan los del dron
 const ejes_pid_clasicos = ['alabeo', 'cabeceo', 'guinada', 'altitud'];
@@ -178,9 +182,10 @@ function iniciar_grupos_banco() {
 }
 iniciar_grupos_banco();
 
+// Sin sesión (token vencido o borrado) se vuelve al login: antes la página quedaba en "—" sin decir por qué
 const sesion = leer_sesion();
 if (!sesion) {
-  // salir_del_panel();
+  salir_del_panel();
 } else {
   iniciar_control();
 }
@@ -228,6 +233,7 @@ function iniciar_control() {
   const texto_motivo = document.getElementById('texto_motivo');
   const dato_failsafe = document.getElementById('dato_failsafe');
   const dato_sin_control = document.getElementById('dato_sin_control');
+  const dato_geocerca = document.getElementById('dato_geocerca');
   const dato_voltaje = document.getElementById('dato_voltaje');
   const dato_celda = document.getElementById('dato_celda');
   // Banco
@@ -236,6 +242,11 @@ function iniciar_control() {
   const valor_us_prueba = document.getElementById('valor_us_prueba');
   const boton_probar_motor = document.getElementById('boton_probar_motor');
   const confirmar_sin_helices = document.getElementById('confirmar_sin_helices');
+  const confirmar_sin_helices_motor = document.getElementById('confirmar_sin_helices_motor');
+  // Aviso persistente de los mandos (PARO o desarmado no entregados, dron desconectado armado, cambio de máquina bloqueado)
+  const aviso_mandos = document.getElementById('aviso_mandos');
+  const aviso_mandos_texto = document.getElementById('aviso_mandos_texto');
+  const boton_cerrar_aviso_mandos = document.getElementById('boton_cerrar_aviso_mandos');
   const estado_calibracion = document.getElementById('estado_calibracion');
   const boton_calibrar_max = document.getElementById('boton_calibrar_max');
   const boton_calibrar_min = document.getElementById('boton_calibrar_min');
@@ -336,14 +347,32 @@ function iniciar_control() {
     deslizador.style.setProperty('--relleno', `${limitar(nivel, 0, 1) * 100}%`);
   }
 
+  // ===== Aviso de los mandos =====
+  // Fuera del registro (que puede estar oculto): lo que el operador NO puede pasar por alto. Se queda hasta que se cierra
+  // o hasta que la situación se resuelve (ocultar_aviso_mandos con la misma clave)
+  let clave_aviso_mandos = '';
+  function mostrar_aviso_mandos(texto, clave = 'general') {
+    clave_aviso_mandos = clave;
+    aviso_mandos_texto.textContent = texto;
+    aviso_mandos.hidden = false;
+  }
+  function ocultar_aviso_mandos(clave = null) {
+    if (clave && clave !== clave_aviso_mandos) return;
+    clave_aviso_mandos = '';
+    aviso_mandos.hidden = true;
+  }
+  boton_cerrar_aviso_mandos.addEventListener('click', () => ocultar_aviso_mandos());
+
   // ===== Máquinas =====
   let maquina_actual = '';
+  let sin_maquinas = true;            // el selector queda deshabilitado mientras no haya máquinas que elegir
 
   async function cargar_maquinas() {
     try {
       const maquinas = await pedir_api('/machine_rt/search_all_machine_rt_not');
       maquinas.sort((a, b) => a.number - b.number);
       selector_maquina.replaceChildren();
+      sin_maquinas = maquinas.length === 0;
       if (maquinas.length === 0) {
         selector_maquina.append(new Option('Sin máquinas registradas', ''));
         selector_maquina.disabled = true;
@@ -360,6 +389,8 @@ function iniciar_control() {
       seleccionar_maquina(inicial);
     } catch (error) {
       if (error.message === 'sesion_invalida') return;
+      sin_maquinas = true;
+      selector_maquina.disabled = true;
       selector_maquina.replaceChildren(new Option('No disponible', ''));
       cambiar_estado_camara('error', error.message);
       registrar(`Máquinas: ${error.message}`, 'error');
@@ -372,10 +403,23 @@ function iniciar_control() {
     guardar_preferencia(clave_maquina, nombre);
     registrar(`Máquina seleccionada: ${nombre}.`);
     conectar_camara();
+    // El mapa olvida la posición (y el home tomado del dron) de la máquina anterior: la geocerca no debe usarlos
+    llamar_mapa('cambiar_maquina', nombre);
     if (anterior !== nombre) aplicar_estado_maquina(anterior);
   }
 
-  selector_maquina.addEventListener('change', () => seleccionar_maquina(selector_maquina.value));
+  // Con el dron armado, calibrando o con un motor girando NO se cambia de máquina: el dron anterior se quedaría sin
+  // palancas y el PARO saldría hacia la máquina nueva. refrescar_mandos deshabilita el selector; esto cubre el resto
+  selector_maquina.addEventListener('change', () => {
+    const motivo = motivo_no_cambiar_maquina({ armado, calibrando: paso_calibracion !== null, probando_motor: prueba_motor !== null });
+    if (motivo && selector_maquina.value !== maquina_actual) {
+      selector_maquina.value = maquina_actual;
+      registrar(motivo, 'error');
+      mostrar_aviso_mandos(motivo, 'maquina');
+      return;
+    }
+    seleccionar_maquina(selector_maquina.value);
+  });
 
   // ===== Cámara =====
   const textos_estado_camara = {
@@ -486,7 +530,8 @@ function iniciar_control() {
         else cambiar_estado_camara('sin_senal', 'La cámara no está transmitiendo. Enciende la ESP32-CAM o revisa su WiFi.');
         break;
       case 'stats':
-        hud_estadisticas.textContent = `${evento.fps.toFixed(1)} fps · ${evento.kbps} kB/s${evento.dropped ? ` · ${evento.dropped} desc.` : ''}`;
+        // Un stats sin fps (o con otro tipo) no debe romper el resto del mensaje
+        hud_estadisticas.textContent = `${es_numero(evento.fps) ? evento.fps.toFixed(1) : '—'} fps · ${es_numero(evento.kbps) ? evento.kbps : '—'} kB/s${es_numero(evento.dropped) && evento.dropped ? ` · ${evento.dropped} desc.` : ''}`;
         break;
       case 'status':
         sincronizar_ajustes(evento);
@@ -666,7 +711,16 @@ function iniciar_control() {
       soltar_mandos();
       refrescar_estado_enlace();
     },
-    al_rechazo: () => registrar('La API rechazó la sesión. Redirigiendo…', 'error'),
+    al_rechazo: () => registrar('La API cerró el enlace de mandos: comprobando la sesión…', 'error'),
+    // El token sirve pero el rol ya no alcanza (lo bajaron): la sesión sigue, los mandos no
+    al_sin_permiso: () => {
+      registrar('Tu rol ya no permite controlar el dron (requiere nivel 4).', 'error');
+      soltar_mandos();
+      cerrar_camara();
+      aviso_permisos.hidden = false;
+      cuadricula_control.hidden = true;
+      selector_maquina.disabled = true;
+    },
     al_reintento: (espera_ms) => registrar(`Enlace de mandos cerrado. Reintento en ${Math.round(espera_ms / 1000)} s.`, 'error'),
   });
 
@@ -703,9 +757,9 @@ function iniciar_control() {
     // Saludo inicial de main.py: {"message": "..."} sin campo tipo
     if (!mensaje.tipo && typeof mensaje.message === 'string') {
       const texto = mensaje.message;
-      if (texto === 'Unauthorized' || texto.startsWith('WebSocket error')) {
-        enlace_api.marcar_rechazada();
-        registrar(`La API rechazó la sesión: ${texto}`, 'error');
+      if (texto === 'Unauthorized' || texto === 'Role insuficiente' || texto.startsWith('WebSocket error')) {
+        enlace_api.marcar_rechazada(texto);
+        registrar(`La API rechazó el enlace de mandos: ${texto}`, 'error');
       } else if (texto === 'Password received') {
         api_autenticada = true;
         registrar('Enlace de mandos listo.');
@@ -717,9 +771,13 @@ function iniciar_control() {
     // línea, el estado_dron de uno no debe armar ni desarmar los mandos del otro
     if (typeof mensaje.machine === 'string') {
       if (mensaje.tipo === 'estado_dron') estados_dron.set(mensaje.machine, mensaje);
-      if (mensaje.tipo === 'error') estados_dron.delete(mensaje.machine);
+      // Solo un aviso de desconexión borra su estado: el "error" por una segunda conexión rechazada
+      // (L2-08) llega con el dron vivo y lo dejaba pintado como "Desarmado" (R3A-09)
+      if (es_aviso_desconexion(mensaje, mensaje.machine)) estados_dron.delete(mensaje.machine);
       if (maquina_actual && mensaje.machine !== maquina_actual && tipos_del_dron.has(mensaje.tipo)) return;
     }
+    // La máquina elegida se desconectó: no se sabe cómo quedó, pero ya no hay a quién mandar palancas
+    if (es_aviso_desconexion(mensaje, maquina_actual)) dron_desconectado();
     switch (mensaje.tipo) {
       case 'telemetria':
         ultimo_mensaje_dron_ms = Date.now();
@@ -740,8 +798,9 @@ function iniciar_control() {
         break;
       case 'comando': {
         const texto = mensaje.api_response?.message ?? 'sin respuesta';
-        const enviado = texto.startsWith('Enviado a');
-        if (mensaje.action === 'iniciar_mision') llamar_mapa('respuesta_comando', texto, enviado);
+        const enviado = comando_entregado(texto);
+        if (mensaje.action === 'iniciar_mision') llamar_mapa('respuesta_comando', texto);
+        if (confirmaciones_pendientes.has(mensaje.action)) respuesta_comando_critico(mensaje.action, texto);
         // probar_motor se repite cada segundo mientras se mantiene el botón: solo se registra si falla
         if (enviado && mensaje.action === 'probar_motor') break;
         registrar(`API · ${textos_accion[mensaje.action] ?? mensaje.action}: ${texto}`, enviado ? 'info' : 'error');
@@ -794,8 +853,12 @@ function iniciar_control() {
       enviar_api({ tipo: 'comando', action: 'calibrar_esc', machine: anterior, paso: 'fin' });
     }
     reiniciar_calibracion();
+    confirmar_sin_helices_motor.checked = false;
     // El control era de la máquina anterior: con la nueva hay que volver a armar desde esta pestaña
     cancelar_preparacion_armado();
+    cancelar_confirmaciones_mando();
+    limpiar_confirmaciones_pendientes();
+    ocultar_aviso_mandos('maquina');
     tengo_el_control = false;
     armar_pedido_ms = 0;
     acciones_dron = null;
@@ -803,6 +866,8 @@ function iniciar_control() {
     ultimo_motivo = '';
     texto_motivo.hidden = true;
     tarjeta_estado_vuelo.hidden = true;
+    // El PID mostrado (ejes, topes y "Sincronizado") era del dron anterior
+    restablecer_ejes_pid();
     const estado = estados_dron.get(maquina_actual);
     if (estado) {
       procesar_estado_dron(estado);
@@ -810,6 +875,20 @@ function iniciar_control() {
       establecer_familia_modo('clasico');
       establecer_armado(false);
       establecer_modo(nombres_modo[modo_actual] && !modos_v1m.includes(modo_actual) ? modo_actual : 'estabilizado');
+    }
+    // Si el dron nuevo dice que admite pid_leer, se le piden sus ganancias reales
+    if (estado && acciones_dron?.has('pid_leer') && api_autenticada) enviar_comando('pid_leer');
+  }
+
+  // El dron se desconectó (aviso de la API): ya no hay a quién mandar palancas ni confirmación posible
+  function dron_desconectado() {
+    const estaba_armado = armado;
+    limpiar_confirmaciones_pendientes();
+    detener_prueba_motor(false);
+    if (estaba_armado) {
+      establecer_armado(false);
+      mostrar_aviso_mandos(`${maquina_actual} se desconectó con los motores armados: verifica su estado al reconectar (el panel lo muestra desarmado porque ya no puede mandarle nada).`, 'desconexion');
+      registrar(`${maquina_actual} se desconectó estando armado.`, 'error');
     }
   }
 
@@ -853,14 +932,12 @@ function iniciar_control() {
     const tipo_fix = gps.fix ? (gps.fix_type === 3 ? '3D' : gps.fix_type === 2 ? '2D' : 'fix') : 'sin fix';
     document.getElementById('hud_fix').textContent = typeof gps.fix === 'boolean' ? `Sat · ${tipo_fix}` : 'GPS · sat';
     escribir_numero('hud_lidar', lidar_distance.distance, 2);
-    // Batería: el dron grande manda c1..c6 (voltaje de cada celda); el v1m, el voltaje total y cuántas celdas tiene
-    const celdas = [batery.c1, batery.c2, batery.c3, batery.c4, batery.c5, batery.c6].filter(es_numero);
-    let promedio = celdas.length ? celdas.reduce((suma, voltaje) => suma + voltaje, 0) / celdas.length : null;
+    // Batería: el dron grande manda c1..c6 (voltaje de cada celda); el v1m, el voltaje total y cuántas celdas tiene.
+    // leer_bateria (logica_panel.js) entiende los dos formatos; el Home usa la misma función
+    const bateria = leer_bateria(batery);
     const hay_total = es_numero(batery.voltaje) && es_numero(batery.celdas) && batery.celdas > 0;
-    if (!es_numero(promedio) && hay_total) promedio = batery.voltaje / batery.celdas;
-    const carga = es_numero(promedio) ? limitar((promedio - voltaje_celda_minimo) / (voltaje_celda_maximo - voltaje_celda_minimo), 0, 1) * 100 : null;
-    escribir_numero('hud_bateria', carga, 0);
-    if (vuelo && typeof vuelo === 'object') pintar_vuelo(vuelo, batery, hay_total ? promedio : null);
+    escribir_numero('hud_bateria', bateria.carga, 0);
+    if (vuelo && typeof vuelo === 'object') pintar_vuelo(vuelo, batery, hay_total ? bateria.promedio_celda : null);
     if (comparacion && typeof comparacion === 'object') pintar_comparacion(comparacion);
   }
 
@@ -888,6 +965,8 @@ function iniciar_control() {
       // Más de CONTROL_VIGENTE_MS (300 ms) sin palancas: el dron ya está nivelando por su cuenta
       dato_sin_control.classList.toggle('esta_alerta', vuelo.ms_sin_control > 300);
     }
+    // Firmware sin el campo (anterior a R2F-02): se deja el guion
+    if ('geocerca' in vuelo) dato_geocerca.textContent = texto_geocerca_vuelo(vuelo.geocerca);
     if (es_numero(batery.voltaje)) {
       dato_voltaje.textContent = `${batery.voltaje.toFixed(2)} V${es_numero(batery.celdas) ? ` · ${batery.celdas}S` : ''}`;
     } else {
@@ -935,8 +1014,135 @@ function iniciar_control() {
     latidos_hasta_ms = 0;
   }
 
+  // ===== Confirmación de dos pasos: Armar y Despegar =====
+  // Un toque accidental no arranca los motores ni levanta el dron: el primer clic cambia el texto ("¿Armar? Pulsa otra
+  // vez") y solo el segundo, antes de tiempo_confirmar_mando_ms, manda la orden. Desarmar, aterrizar y el PARO no piden
+  // confirmación: son las órdenes que hacen falta en una emergencia
+  const confirmaciones_mando = new Map();      // boton -> {temporizador, texto_original, elemento_texto}
+
+  function pedir_confirmacion_mando(boton, elemento_texto, texto_confirmar) {
+    const pendiente = confirmaciones_mando.get(boton);
+    if (pendiente) {
+      cancelar_confirmacion_mando(boton);
+      return true;
+    }
+    const texto_original = elemento_texto.textContent;
+    elemento_texto.textContent = texto_confirmar;
+    boton.classList.add('esta_confirmando');
+    const temporizador = setTimeout(() => cancelar_confirmacion_mando(boton), tiempo_confirmar_mando_ms);
+    confirmaciones_mando.set(boton, { temporizador, texto_original, elemento_texto });
+    return false;
+  }
+
+  function cancelar_confirmacion_mando(boton) {
+    const pendiente = confirmaciones_mando.get(boton);
+    if (!pendiente) return;
+    clearTimeout(pendiente.temporizador);
+    pendiente.elemento_texto.textContent = pendiente.texto_original;
+    boton.classList.remove('esta_confirmando');
+    confirmaciones_mando.delete(boton);
+  }
+
+  function cancelar_confirmaciones_mando() {
+    [...confirmaciones_mando.keys()].forEach(cancelar_confirmacion_mando);
+  }
+
+  // ===== PARO y desarmado: confirmados, no supuestos =====
+  // enviar_comando devuelve true si el socket estaba abierto, pero la API puede no entregarlo ("Ningún dron conectado",
+  // "El dron X no admite paro_emergencia", "Role insuficiente"...). El dron solo se da por desarmado cuando:
+  //   dron grande / simulador: la API responde "Enviado a N dron(es)"
+  //   dron v1m (reporta "estado"): además su estado_dron / telemetría deja de decir ARMADO
+  // Un rechazo, o el silencio de la API en tiempo_respuesta_api_ms, enciende el aviso rojo y se reintenta si tiene sentido.
+  const confirmaciones_pendientes = new Map();  // accion -> {maquina, datos, intentos, temporizador, entregado}
+  const nombres_critico = { paro_emergencia: 'PARO', desarmar: 'DESARMADO' };
+
+  function esperar_confirmacion(accion, datos = {}) {
+    limpiar_confirmacion(accion);
+    const pendiente = { maquina: maquina_actual, datos, intentos: 1, temporizador: null, entregado: false };
+    confirmaciones_pendientes.set(accion, pendiente);
+    pendiente.temporizador = setTimeout(() => sin_respuesta_critica(accion), tiempo_respuesta_api_ms);
+    pintar_insignia_pendiente();
+  }
+
+  function limpiar_confirmacion(accion) {
+    const pendiente = confirmaciones_pendientes.get(accion);
+    if (!pendiente) return;
+    clearTimeout(pendiente.temporizador);
+    confirmaciones_pendientes.delete(accion);
+  }
+
+  function limpiar_confirmaciones_pendientes() {
+    const habia = confirmaciones_pendientes.size > 0;
+    [...confirmaciones_pendientes.keys()].forEach(limpiar_confirmacion);
+    if (habia) {
+      ocultar_aviso_mandos('paro_emergencia');
+      ocultar_aviso_mandos('desarmar');
+    }
+  }
+
+  function pintar_insignia_pendiente() {
+    if (!armado) return;
+    const paro = confirmaciones_pendientes.has('paro_emergencia');
+    if (!paro && !confirmaciones_pendientes.has('desarmar')) return;
+    insignia_armado.textContent = paro ? 'PARO sin confirmar' : 'Desarmando…';
+  }
+
+  function reintentar_critico(accion, motivo) {
+    const pendiente = confirmaciones_pendientes.get(accion);
+    if (!pendiente) return;
+    clearTimeout(pendiente.temporizador);
+    const nombre = nombres_critico[accion];
+    if (pendiente.intentos >= reintentos_comando_critico || pendiente.maquina !== maquina_actual) {
+      mostrar_aviso_mandos(`${nombre} NO ENTREGADO a ${pendiente.maquina}: ${motivo}. El dron puede seguir armado: `
+        + (accion === 'paro_emergencia' ? 'repite el PARO o desconecta la batería si puedes hacerlo con seguridad.' : 'vuelve a intentarlo o usa el PARO.'), accion);
+      pendiente.temporizador = null;
+      return;
+    }
+    pendiente.intentos += 1;
+    mostrar_aviso_mandos(`${nombre} NO ENTREGADO a ${pendiente.maquina}: ${motivo}. Reintentando (${pendiente.intentos}/${reintentos_comando_critico})…`, accion);
+    const enviado = enviar_api({ tipo: 'comando', action: accion, machine: pendiente.maquina, ...pendiente.datos });
+    if (enviado) registrar(`${textos_accion[accion]}: reintento ${pendiente.intentos}.`, 'envio');
+    pendiente.temporizador = setTimeout(() => sin_respuesta_critica(accion), tiempo_respuesta_api_ms);
+  }
+
+  function sin_respuesta_critica(accion) {
+    const pendiente = confirmaciones_pendientes.get(accion);
+    if (!pendiente) return;
+    if (pendiente.entregado) {
+      // v1m: la API lo entregó pero el dron sigue reportando ARMADO
+      mostrar_aviso_mandos(`${nombres_critico[accion]} entregado a ${pendiente.maquina}, pero el dron sigue reportando ARMADO. `
+        + (accion === 'paro_emergencia' ? 'Repite el PARO.' : 'Vuelve a desarmar o usa el PARO.'), accion);
+      return;
+    }
+    reintentar_critico(accion, 'la API no respondió');
+  }
+
+  function respuesta_comando_critico(accion, texto) {
+    const pendiente = confirmaciones_pendientes.get(accion);
+    if (!pendiente || pendiente.entregado) return;
+    if (!comando_entregado(texto)) {
+      if (rechazo_reintentable(texto)) reintentar_critico(accion, texto);
+      else {
+        pendiente.intentos = reintentos_comando_critico;
+        reintentar_critico(accion, texto);
+      }
+      return;
+    }
+    clearTimeout(pendiente.temporizador);
+    if (!estado_vuelo_reportado) {
+      // Dron grande / simulador: "Enviado a" es la única confirmación que hay
+      establecer_armado(false);
+      return;
+    }
+    // v1m: falta que su estado deje de decir ARMADO (aplicar_estado_vuelo -> establecer_armado(false) lo limpia)
+    pendiente.entregado = true;
+    if (!armado) { limpiar_confirmacion(accion); ocultar_aviso_mandos(accion); return; }
+    pendiente.temporizador = setTimeout(() => sin_respuesta_critica(accion), tiempo_estado_dron_ms);
+  }
+
   function pintar_control_ajeno() {
-    const ajeno = armado && !tengo_el_control;
+    // Tras un PARO sin confirmar esta pestaña soltó el control a propósito: no es "otro panel"
+    const ajeno = armado && !tengo_el_control && !confirmaciones_pendientes.size;
     aviso_control_ajeno.hidden = !ajeno;
     if (ajeno && !control_ajeno_avisado) {
       registrar('Otro panel tiene el control de este dron: desde aquí no se mandan palancas (el PARO sí funciona).', 'error');
@@ -947,6 +1153,10 @@ function iniciar_control() {
   function refrescar_mandos() {
     const listo = api_autenticada;
     boton_armar.disabled = !listo;
+    // Cambiar de máquina armado, calibrando o con un motor girando dejaría al dron anterior sin palancas (L4-02)
+    const motivo_maquina = motivo_no_cambiar_maquina({ armado, calibrando: paso_calibracion !== null, probando_motor: prueba_motor !== null });
+    selector_maquina.disabled = sin_maquinas || Boolean(motivo_maquina);
+    selector_maquina.title = motivo_maquina || '';
     // El dron v1m solo cambia de modo DESARMADO (PROTOCOLO.md §3)
     selector_modo.disabled = !listo || (familia_modo === 'v1m' && armado);
     // El PARO nunca se deshabilita: sin enlace, al pulsarlo avisa en el registro que no salió
@@ -959,7 +1169,9 @@ function iniciar_control() {
     palancas.forEach((palanca) => palanca.classList.toggle('esta_deshabilitada', !listo || !armado || !tengo_el_control));
     // Banco: solo en modo banco y DESARMADO (lo mismo que exige el firmware)
     const banco_listo = listo && modo_actual === 'banco' && !armado;
-    boton_probar_motor.disabled = !banco_listo || !dron_admite('probar_motor');
+    // Probar motor también exige confirmar que no hay hélices (antes solo la calibración lo pedía)
+    boton_probar_motor.disabled = !banco_listo || !dron_admite('probar_motor') || !confirmar_sin_helices_motor.checked;
+    boton_probar_motor.title = banco_listo && !confirmar_sin_helices_motor.checked ? 'Marca primero que quitaste las hélices.' : '';
     if (boton_probar_motor.disabled) detener_prueba_motor(true);
     refrescar_calibracion(banco_listo && dron_admite('calibrar_esc'));
     boton_guardar_empuje.disabled = !listo || armado || !dron_admite('empuje_guardar');
@@ -976,7 +1188,10 @@ function iniciar_control() {
     if (!valor) {
       tengo_el_control = false;
       armar_pedido_ms = 0;
+      // Desarmado confirmado (por la API o por el estado del dron): ya no hay PARO ni desarmado pendientes
+      limpiar_confirmaciones_pendientes();
     }
+    if (valor !== armado) cancelar_confirmaciones_mando();
     armado = valor;
     boton_armar.setAttribute('aria-pressed', String(valor));
     texto_boton_armar.textContent = valor ? 'Desarmar motores' : 'Armar motores';
@@ -1008,6 +1223,7 @@ function iniciar_control() {
     if (!en_banco && anterior === 'banco') {
       detener_prueba_motor(true);
       reiniciar_calibracion();
+      confirmar_sin_helices_motor.checked = false;
       if (pestana_banco.getAttribute('aria-selected') === 'true') mostrar_pestana_control('pestana_vuelo');
     }
     refrescar_mandos();
@@ -1029,12 +1245,16 @@ function iniciar_control() {
 
   boton_armar.addEventListener('click', () => {
     if (armado) {
-      if (enviar_comando('desarmar') && !estado_vuelo_reportado) establecer_armado(false);
+      // Desarmar no pide confirmación, pero solo se da por hecho cuando la API (y el v1m) lo confirman
+      if (enviar_comando('desarmar')) esperar_confirmacion('desarmar');
+      else mostrar_aviso_mandos('DESARMADO NO ENVIADO: no hay enlace con la API.', 'desarmar');
       return;
     }
     if (temporizador_armado) return;      // ya se está preparando
     // Una pestaña en segundo plano no arma ni manda latidos
     if (document.visibilityState !== 'visible') return;
+    // Primer clic: pide confirmación; el segundo (antes de 3 s) arma
+    if (!pedir_confirmacion_mando(boton_armar, texto_boton_armar, '¿Armar motores? Pulsa otra vez')) return;
     if (familia_modo === 'v1m') {
       // Primero ~500 ms de palancas en 0 (solo desde esta pestaña visible) y luego "armar"
       latidos_hasta_ms = Date.now() + preparacion_armado_ms + ventana_armado_ms;
@@ -1045,8 +1265,12 @@ function iniciar_control() {
     }
   });
 
+  // Despegar pide un segundo clic (levanta el dron); aterrizar, mantener y regresar a casa van al primero
+  const acciones_con_confirmacion = { despegar: '¿Despegar? Pulsa otra vez' };
   botones_mando.forEach((boton) => {
     boton.addEventListener('click', () => {
+      const texto_confirmar = acciones_con_confirmacion[boton.dataset.accion];
+      if (texto_confirmar && !pedir_confirmacion_mando(boton, boton.querySelector('span'), texto_confirmar)) return;
       if (!enviar_comando(boton.dataset.accion)) return;
       boton.classList.add('esta_enviado');
       setTimeout(() => boton.classList.remove('esta_enviado'), 900);
@@ -1078,6 +1302,8 @@ function iniciar_control() {
     // Tras el PARO esta pestaña pierde el control (establecer_armado(false)) y deja de mandar palancas: si el paro
     // no le hubiera llegado al dron, el silencio hace saltar su failsafe (segunda línea de defensa)
     cancelar_preparacion_armado();
+    cancelar_confirmaciones_mando();
+    confirmar_sin_helices_motor.checked = false;
     tengo_el_control = false;
     armar_pedido_ms = 0;
     botones_paro.forEach((boton) => {
@@ -1085,12 +1311,20 @@ function iniciar_control() {
       setTimeout(() => boton.classList.remove('esta_presionado'), 400);
     });
     if (!enviar_comando('paro_emergencia')) {
-      registrar('PARO NO ENVIADO: no hay enlace con la API. Desconecta la batería si puedes hacerlo con seguridad.', 'error');
+      const texto = 'PARO NO ENVIADO: no hay enlace con la API. Desconecta la batería si puedes hacerlo con seguridad.';
+      registrar(texto, 'error');
+      mostrar_aviso_mandos(texto, 'paro_emergencia');
+      refrescar_mandos();
       return;
     }
-    // Tras el paro el dron queda DESARMADO; si estaba calibrando, también se cierra la calibración
+    // Si estaba calibrando, también se cierra la calibración
     if (calibrando) enviar_comando('calibrar_esc', { paso: 'fin' });
-    establecer_armado(false);
+    // El dron NO se da por desarmado todavía: espera la respuesta de la API (y el estado del v1m). Mientras tanto
+    // esta pestaña ya no manda palancas: si el paro no llegara, el silencio hace saltar el failsafe del v1m
+    esperar_confirmacion('paro_emergencia');
+    if (!armado) limpiar_confirmacion('paro_emergencia');   // ya estaba desarmado: el paro es solo por si acaso
+    pintar_control_ajeno();
+    refrescar_mandos();
   }
 
   botones_paro.forEach((boton) => {
@@ -1335,15 +1569,30 @@ function iniciar_control() {
     return Math.round(valor * factor) / factor;
   }
 
-  // Solo copia ejes actuales y ganancias con valores numéricos (el borrador o el dron pueden traer otra cosa)
+  // Solo copia ejes actuales y ganancias con valores numéricos (el borrador o el dron pueden traer otra cosa), y
+  // limitadas a los topes del eje: un borrador viejo de localStorage con kp = 50 no debe llegar a "Enviar PID"
   function copiar_pid(origen, destino) {
     ejes_pid.forEach((eje) => {
       destino[eje] ??= { kp: 0, ki: 0, kd: 0 };
       ganancias_pid.forEach((ganancia) => {
         const valor = origen?.[eje]?.[ganancia];
-        if (es_numero(valor)) destino[eje][ganancia] = valor;
+        if (es_numero(valor)) destino[eje][ganancia] = redondear_pid(limitar(valor, 0, limite_pid(eje, ganancia)));
       });
     });
+  }
+
+  // Al cambiar de máquina: vuelven los ejes del dron grande y "Sin enviar". Si la nueva es un v1m, su respuesta a
+  // pid_leer (o su próximo "pid") vuelve a poner sus ejes
+  function restablecer_ejes_pid() {
+    ejes_pid = [...ejes_pid_clasicos];
+    ejes_pid_del_dron = false;
+    valores_pid_enviados = null;
+    ejes_pid.forEach((eje) => { valores_pid[eje] ??= structuredClone(valores_pid_base[eje]); });
+    if (!ejes_pid.includes(eje_pid_actual)) eje_pid_actual = ejes_pid[0];
+    construir_pestanas_pid();
+    document.getElementById('nota_pid').textContent = texto_nota_pid;
+    mostrar_respuesta(respuesta_pid, '', false);
+    pintar_pid();
   }
 
   function limite_pid(eje, ganancia) {
@@ -1620,7 +1869,15 @@ function iniciar_control() {
   }
 
   function enviar_paso_calibracion(paso) {
-    if (!enviar_comando('calibrar_esc', { paso })) return;
+    // El máximo se manda con la batería de los motores DESCONECTADA (se conecta después, con los ESC ya
+    // en 2000 µs). Sin ADC de batería el dron no puede comprobarlo: exige que el usuario lo confirme
+    // con "bateria_desconectada": true (PROTOCOLO.md, calibrar_esc, R3F-04)
+    const campos = { paso };
+    if (paso === 'max') {
+      if (!window.confirm('¿La batería de los motores está DESCONECTADA y el dron sin hélices? Los ESC recibirán 2000 µs; conecta la batería solo cuando el registro lo indique.')) return;
+      campos.bateria_desconectada = true;
+    }
+    if (!enviar_comando('calibrar_esc', campos)) return;
     if (paso === 'fin') {
       paso_calibracion = null;
       texto_calibracion = 'Terminada';
@@ -1637,6 +1894,7 @@ function iniciar_control() {
   }
 
   confirmar_sin_helices.addEventListener('change', refrescar_mandos);
+  confirmar_sin_helices_motor.addEventListener('change', refrescar_mandos);
   boton_calibrar_max.addEventListener('click', () => enviar_paso_calibracion('max'));
   boton_calibrar_min.addEventListener('click', () => enviar_paso_calibracion('min'));
   boton_calibrar_fin.addEventListener('click', () => enviar_paso_calibracion('fin'));

@@ -1,5 +1,11 @@
-// Página de prueba del mapa (contrato §3): datos falsos, sin login.
+// Página de prueba del mapa (contrato §3): datos falsos, sin login. SOLO en local (Live Server / servidor_sitio.py en
+// localhost): publicada no sirve para nada y ?api= aceptaba cualquier origen para el .pmtiles, así que fuera de local
+// se va al Home del panel (que pide sesión).
 // ?dev=1 → teselas OSM (lo resuelve mapa_samati.js) · ?api=<url> → API para el .pmtiles SOLO en esta página
+if (!es_sitio_local) {
+  location.replace(new URL('../index.html', location.href).href);
+  throw new Error('La página de prueba del mapa solo funciona en local.');
+}
 const parametros_prueba = new URLSearchParams(location.search);
 const api_prueba = parametros_prueba.get('api') || '';
 const centro_prueba = { latitude: 21.1619, longitude: -86.8515 };

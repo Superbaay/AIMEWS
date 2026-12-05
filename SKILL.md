@@ -40,7 +40,7 @@ AIMEWS/
 │   │   ├── __init__.py
 │   │   ├── base_model_bm.py      ← modelos Pydantic (user, order)
 │   │   ├── def_bm.py             ← búsqueda de usuarios en MongoDB
-│   │   └── segurity_bm.py        ← bcrypt, JWT y verificación de rol
+│   │   └── security_bm.py        ← bcrypt, JWT y verificación de rol
 │   └── Routers_BM/
 │       └── rt_bm.py              ← reservado para routers (vacío)
 ├── context/                      ← documentación del proyecto (PDF, solo local)

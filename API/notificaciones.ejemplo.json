@@ -1,0 +1,17 @@
+{
+  "_leeme": "Copia este archivo como notificaciones.json (está en .gitignore) y llena solo los canales que uses. Vacío = apagado.",
+  "smtp": {
+    "host": "smtp.gmail.com",
+    "puerto": 587,
+    "usuario": "cuenta@ejemplo.com",
+    "clave": "contraseña de aplicación",
+    "de": "cuenta@ejemplo.com",
+    "para": [
+      "proteccion.civil@ejemplo.gob.mx"
+    ]
+  },
+  "telegram": {
+    "token": "",
+    "chat_id": ""
+  }
+}
