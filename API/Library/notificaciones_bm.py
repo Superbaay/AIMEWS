@@ -247,15 +247,18 @@ _reenvios: deque = deque()
 _reenvios_lock = threading.Lock()
 
 
-def _cupo_reenvio() -> bool:
-    """Toma un lugar del cupo global de reenvíos manuales; False si ya no queda."""
+def _cupo_reenvio(gastar: bool) -> bool:
+    """¿Queda cupo global de reenvíos manuales? Con gastar=True además toma un lugar. Se consulta antes
+    de reclamar la alerta y se gasta solo si de verdad se va a enviar: antes un 429 por "reciente" también
+    lo gastaba y 9 de esos dejaban sin reenvíos a todos por 10 min (R6A-01)."""
     ahora = time.monotonic()
     with _reenvios_lock:
         while _reenvios and ahora - _reenvios[0] > ventana_reenvios_s:
             _reenvios.popleft()
         if len(_reenvios) >= max_reenvios:
             return False
-        _reenvios.append(ahora)
+        if gastar:
+            _reenvios.append(ahora)
         return True
 
 
@@ -276,7 +279,7 @@ def notificar(numero: int, forzar: bool = False) -> dict:
         filtro["$or"] = [{"notificacion": {"$exists": False}},
                          {"notificacion.estado": {"$in": list(estados_sin_entregar)}},
                          {"notificacion.fecha": {"$lt": limite}}]
-        if not _cupo_reenvio():
+        if not _cupo_reenvio(gastar=False):
             return {"estado": "limite"}
     alerta = db.alerts.find_one_and_update(
         filtro, {"$set": {"notificacion": {"estado": "enviando", "fecha": datetime.now(timezone.utc)}}},
@@ -285,6 +288,8 @@ def notificar(numero: int, forzar: bool = False) -> dict:
         if forzar and db.alerts.find_one({"number": numero}, {"_id": 1}) is not None:
             return {"estado": "reciente"}
         return {"estado": "ya_avisada" if not forzar else "no_existe"}
+    if forzar:
+        _cupo_reenvio(gastar=True)
     estado = enviar_alerta(alerta)
     db.alerts.update_one({"number": numero}, {"$set": {"notificacion": estado}})
     return estado
@@ -299,18 +304,47 @@ def _reclamar_pendiente() -> dict | None:
     return alerta
 
 
+def _enviar_pendientes():
+    """Envía las alertas que quedaron "pendiente" (todos los hilos ocupados) hasta que no quede ninguna:
+    antes esperaban a que alguien las reenviara a mano (R5A-02)."""
+    while (alerta := _reclamar_pendiente()) is not None:
+        estado = enviar_alerta(alerta)
+        db.alerts.update_one({"number": alerta["number"]}, {"$set": {"notificacion": estado}})
+
+
+def _hilo_pendientes():
+    try:
+        _enviar_pendientes()
+    except Exception:
+        registro.exception("Avisos pendientes: error inesperado")
+    finally:
+        _soltar_hilo()
+
+
+def _soltar_hilo():
+    """Suelta el lugar y, si mientras tanto quedó alguna "pendiente", intenta tomarlo de nuevo para ella.
+    Junto con el segundo intento de notificar_en_segundo_plano cierra la ventana en que una alerta se
+    marcaba pendiente justo antes de soltar y nadie la volvía a tomar (R6A-03)."""
+    _hilos.release()
+    try:
+        hay_pendiente = db.alerts.find_one({"notificacion.estado": "pendiente"}, {"_id": 1}) is not None
+    except Exception:
+        registro.exception("Avisos pendientes: no se pudo revisar la base")
+        return
+    if not hay_pendiente:
+        return
+    if _hilos.acquire(blocking=False):
+        threading.Thread(target=_hilo_pendientes, name="aviso_pendientes", daemon=True).start()
+
+
 def _en_hilo(numero: int):
     try:
         notificar(numero)
-        #Al terminar, el hilo sigue con las que quedaron "pendiente" (todos los hilos ocupados): antes
-        #esperaban a que alguien las reenviara a mano (R5A-02)
-        while (alerta := _reclamar_pendiente()) is not None:
-            estado = enviar_alerta(alerta)
-            db.alerts.update_one({"number": alerta["number"]}, {"$set": {"notificacion": estado}})
+        _enviar_pendientes()
     except Exception:
         registro.exception("Aviso de la alerta %s: error inesperado", numero)
     finally:
-        _hilos.release()
+        _soltar_hilo()
 
 
 def notificar_en_segundo_plano(alerta: dict):
@@ -323,5 +357,8 @@ def notificar_en_segundo_plano(alerta: dict):
         db.alerts.update_one({"number": numero, "notificacion": {"$exists": False}},
                              {"$set": {"notificacion": {"estado": "pendiente", "fecha": datetime.now(timezone.utc),
                                                         "error": "demasiados avisos simultáneos"}}})
+        #Si un hilo se liberó entre el primer intento y la marca, se toma ahora (R6A-03)
+        if _hilos.acquire(blocking=False):
+            threading.Thread(target=_hilo_pendientes, name="aviso_pendientes", daemon=True).start()
         return
     threading.Thread(target=_en_hilo, args=(numero,), name=f"aviso_alerta_{numero}", daemon=True).start()

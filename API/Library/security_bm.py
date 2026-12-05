@@ -134,10 +134,13 @@ class limitador_login:
     espera_max_s = 15 * 60.0
     olvido_s = 60 * 60.0         # un par sin fallos en 1 h se olvida
     max_entradas = 20000
+    max_nombre = 64              # largo del nombre en la clave (los nombres válidos tienen ≤ 40 + "machine:")
+    limpieza_cada_s = 10.0
 
     def __init__(self):
         self.lock = threading.Lock()
         self.clave_huella = secrets.token_bytes(32)
+        self.proxima_limpieza = 0.0
         #clave -> [fallos, bloqueado_hasta, ultimo_fallo, en_curso, huella_ultima_password_fallida]
         self.registro: dict[tuple, list] = {}
 
@@ -150,8 +153,12 @@ class limitador_login:
             return 0.0
         return min(self.espera_max_s, self.espera_base_s * 2 ** (fallos - libres))
 
+    def _clave_nombre(self, ip: str, nombre: str) -> tuple:
+        #Recortado: un nombre de 1 MB no se guarda entero en memoria (R6A-02)
+        return (ip, nombre[: self.max_nombre].lower())
+
     def _claves(self, ip: str, nombre: str):
-        return (((ip, nombre.lower()), self.fallos_libres), ((ip, None), self.fallos_libres_ip))
+        return ((self._clave_nombre(ip, nombre), self.fallos_libres), ((ip, None), self.fallos_libres_ip))
 
     def _entrada(self, clave, ahora: float) -> list:
         entrada = self.registro.get(clave)
@@ -160,8 +167,18 @@ class limitador_login:
         return entrada
 
     def _limpiar(self, ahora: float):
-        if len(self.registro) > self.max_entradas:
-            for clave in [c for c, e in self.registro.items() if e[3] == 0 and ahora - e[2] > self.olvido_s]:
+        """Con más de max_entradas: borra las olvidadas y, si aún sobran, las de fallo más viejo (sin intento
+        en curso) hasta el 90 %. A lo más una vez cada limpieza_cada_s: antes, pasado el tope, CADA login
+        recorría todo el registro con el candado tomado y una inundación de nombres frenaba a todos (R6A-02)."""
+        if len(self.registro) <= self.max_entradas or ahora < self.proxima_limpieza:
+            return
+        self.proxima_limpieza = ahora + self.limpieza_cada_s
+        for clave in [c for c, e in self.registro.items() if e[3] == 0 and ahora - e[2] > self.olvido_s]:
+            del self.registro[clave]
+        sobran = len(self.registro) - int(self.max_entradas * 0.9)
+        if sobran > 0:
+            viejas = sorted((e[2], c) for c, e in self.registro.items() if e[3] == 0 and c[1] is not None)
+            for _, clave in viejas[:sobran]:
                 del self.registro[clave]
 
     def segundos_bloqueado(self, ip: str, nombre: str) -> float:
@@ -184,6 +201,11 @@ class limitador_login:
         ahora = time.monotonic()
         with self.lock:
             self._limpiar(ahora)
+            #Una IP ya bloqueada recibe 429 sin crear la entrada del nombre (R6A-02: cada nombre nuevo de un
+            #atacante bloqueado dejaba una entrada por 1 h)
+            entrada_ip = self.registro.get((ip, None))
+            if entrada_ip is not None and entrada_ip[1] > ahora:
+                return entrada_ip[1] - ahora
             restante, lleno = 0.0, False
             for clave, libres in self._claves(ip, nombre):
                 entrada = self._entrada(clave, ahora)
@@ -243,10 +265,11 @@ class limitador_login:
         El contador por IP no cambia (antes de R2 tampoco lo tocaba)."""
         with self.lock:
             self._resolver(ip, nombre, False)
-            entrada = self.registro.get((ip, nombre.lower()))
+            clave = self._clave_nombre(ip, nombre)
+            entrada = self.registro.get(clave)
             if entrada is not None:
                 if entrada[3] == 0:
-                    del self.registro[(ip, nombre.lower())]
+                    del self.registro[clave]
                 else:
                     entrada[0], entrada[1] = 0, 0.0
 

@@ -352,13 +352,25 @@ def check_distances(machine: str, home: dict, points: list[dict], max_distance: 
     API ya había creado y mandado: R4A-07)."""
     if max_distance is None:
         return
-    references = [("the drone (takeoff)", takeoff)] if takeoff else [("the home", home)]
+    references = [("the drone's reference point", takeoff)] if takeoff else [("the home", home)]
     for index, point in enumerate(points):
         for label, reference in references:
             distance = mapa_bm.distancia_m(reference, point)
             if distance > max_distance:
                 raise ValueError(f"waypoint {index + 1} is {distance:.0f} m from {label}; {machine} accepts at "
                                  f"most {max_distance:g} m (estado_dron.distancia_max_m)")
+
+
+def declared_distance_origin(value) -> dict | None:
+    """estado_dron.origen_distancia: punto fijo desde el que el dron mide distancia_max_m (R6A-04)."""
+    if not isinstance(value, dict) or not mapa_bm.coordenada_valida(value.get("latitude"), value.get("longitude")):
+        return None
+    return {"latitude": float(value["latitude"]), "longitude": float(value["longitude"])}
+
+
+def distance_reference(drone: "drone_conn") -> dict | None:
+    """Desde dónde mide el dron sus waypoints: el origen que declaró; si no, su posición GPS actual."""
+    return drone.distance_origin or drone_gps(drone)
 
 
 def drone_gps(drone: "drone_conn") -> dict | None:
@@ -520,6 +532,7 @@ class drone_conn:
         self.max_message = firmware_max_message         # estado_dron.max_mensaje
         self.altitude_range: tuple[float, float] | None = None   # estado_dron.altitud_waypoint_m (R3A-07)
         self.max_distance: float | None = None                   # estado_dron.distancia_max_m (R4A-07)
+        self.distance_origin: dict | None = None                 # estado_dron.origen_distancia (R6A-04)
         self.restart_key: tuple | None = None                    # último (arranque, geocerca) revisado (R5A-07)
         self.mission_bucket = token_bucket(mission_event_burst, mission_event_hz)
         self.alert_bucket = token_bucket(alert_burst, alert_hz)
@@ -640,6 +653,7 @@ class connection_manager:
             drone.max_message = declared_max_message(message.get("max_mensaje"))
             drone.altitude_range = declared_altitude_range(message.get("altitud_waypoint_m"))
             drone.max_distance = declared_max_distance(message.get("distancia_max_m"))
+            drone.distance_origin = declared_distance_origin(message.get("origen_distancia"))
             self.check_restart(drone.name, message)
         self.broadcast_event(message)
 
@@ -1004,7 +1018,7 @@ async def start_mission(drone: drone_conn | None, machine: str, sender: str, fie
         else:
             home, points = await asyncio.to_thread(load_plan, request["plan_number"])
             check_altitudes(machine, points, drone.altitude_range)
-            check_distances(machine, home, points, drone.max_distance, drone_gps(drone))
+            check_distances(machine, home, points, drone.max_distance, distance_reference(drone))
             check_drone_position(drone, home)
             mission.update(plan_number=request["plan_number"], home=home,
                            geocerca_m=mapa_bm.geocerca_radio_m, altura_max_m=mapa_bm.altura_max_m,

@@ -235,8 +235,9 @@ Modo banco: `"mision":{"mission_number":42,"tipo":"seco","demostracion":true,"ge
   `"Invalid fields: waypoint N altitude A m is outside the mín-máx m that X accepts ..."`. Sin él (firmware v1m), solo vale
   el límite del plan (0 < altitude ≤ 122 m). El simulador declara `[3, 11]` (ALT_WAYPOINT_M: mantiene la altura con el
   LiDAR, que llega a 12 m). El panel propone 10 m por defecto (plan_mision.js).
-- Igual con la distancia (R4A-07): `"distancia_max_m": D` (0 < D ≤ geocerca, 8000 m), medida desde el despegue (la
-  posición GPS del dron al pedir la misión; sin GPS, el home del plan). Un waypoint más lejos se rechaza antes de crear
+- Igual con la distancia (R4A-07): `"distancia_max_m": D` (0 < D ≤ geocerca, 8000 m), medida desde `"origen_distancia":
+  {"latitude","longitude"}` si el dron lo declara (punto fijo: el simulador, su origen = despegue); si no, desde su
+  posición GPS al pedir la misión; sin GPS, desde el home del plan (R6A-04). Un waypoint más lejos se rechaza antes de crear
   la misión. El simulador declara 1000 (DIST_MAX_WAYPOINT_M, medido desde su despegue).
 
 ### 7.5 Estados de una misión (L2-03)

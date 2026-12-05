@@ -191,6 +191,7 @@ async def camera_source(websocket: WebSocket):
     channel.source = websocket
     #Un frame de la conexión anterior (quizá revocada) no sirve de evidencia de esta (R4A-09)
     channel.last_frame = None
+    channel.last_status = None      # el estado de la anterior tampoco se muestra a visores nuevos (R6A-05)
     if old_source is not None:
         try:
             await old_source.close(code=4000, reason="Replaced by a new connection")
@@ -239,6 +240,7 @@ async def camera_source(websocket: WebSocket):
         if channel.source is websocket:
             channel.source = None
             channel.last_frame = None
+            channel.last_status = None
             channel.broadcast_event({"type": "camera_offline"})
         await reject(websocket, "Unauthorized")
 
@@ -249,6 +251,7 @@ async def camera_source(websocket: WebSocket):
         if channel.source is websocket:
             channel.source = None
             channel.last_frame = None
+            channel.last_status = None
             channel.broadcast_event({"type": "camera_offline"})
 
 
