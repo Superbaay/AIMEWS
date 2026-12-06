@@ -809,6 +809,22 @@ static void prueba_mision_armado(void)
         REVISA(aviso_abortar_armar(&av, MODO_VUELO, "A") != NULL);        // A debe confirmar de nuevo
         REVISA(aviso_abortar_armar(&av, MODO_VUELO, "A") == NULL);
     }
+    // R7F-09: un panel sin "from" ("") también confirma con su segundo armar; y el modo encolado
+    // ("modo vuelo" que la telemetría aún no muestra) cuenta como vuelo.
+    {
+        aviso_abortar_t av;
+        aviso_abortar_activar(&av);
+        REVISA(aviso_abortar_armar(&av, MODO_VUELO, "") != NULL);
+        REVISA(aviso_abortar_armar(&av, MODO_VUELO, "") == NULL && !av.activo);
+        aviso_abortar_activar(&av);
+        REVISA(aviso_abortar_armar(&av, MODO_VUELO, "") != NULL);
+        REVISA(aviso_abortar_armar(&av, MODO_VUELO, "A") != NULL);   // otro panel en medio
+        REVISA(aviso_abortar_armar(&av, MODO_VUELO, "") != NULL);    // "" debe confirmar de nuevo
+        REVISA(modo_para_aviso(MODO_BANCO, true, MODO_VUELO) == MODO_VUELO);
+        REVISA(modo_para_aviso(MODO_BANCO, false, MODO_VUELO) == MODO_BANCO);
+        REVISA(modo_para_aviso(MODO_VUELO, true, MODO_BANCO) == MODO_VUELO);
+        REVISA(modo_para_aviso(MODO_BANCO, true, MODO_BANCO) == MODO_BANCO);
+    }
     REVISA(rechazo_mision(false, false, true, MODO_VUELO, false, true) != NULL);   // armado: no (solo el piloto)
     REVISA(rechazo_mision(true, false, false, MODO_VUELO, false, true) != NULL);
     REVISA(rechazo_mision(true, true, false, MODO_BANCO, false, true) != NULL);

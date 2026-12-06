@@ -166,10 +166,11 @@ static void imprimir_estado(const telemetria_vuelo_t *t)
     char bat[16];
     if (t->v_bateria < 0.0f) snprintf(bat, sizeof(bat), "sin medida");
     else snprintf(bat, sizeof(bat), "%.2f V", (double)t->v_bateria);
-    printf("%-9s %-5s | lazo %4.0f Hz hueco %5lu us err %lu | R%+6.1f P%+6.1f Y%+6.1f | "
+    printf("%-9s %-5s | lazo %4.0f Hz hueco %5lu us err %lu nan %lu | R%+6.1f P%+6.1f Y%+6.1f | "
            "acel %.2f M %u %u %u %u%s | ctrl %lu ms | bat %s | API %s | %s\n",
            estados[t->estado], modos[t->modo], (double)t->lazo_hz,
            (unsigned long)t->lazo_atraso_max_us, (unsigned long)t->imu_errores_i2c,
+           (unsigned long)t->imu_muestras_malas,   /* R7F-08: muestras NaN/Inf descartadas */
            (double)t->kalman.alabeo, (double)t->kalman.cabeceo, (double)t->kalman.guinada,
            (double)t->acelerador, t->motores_us[0], t->motores_us[1], t->motores_us[2],
            t->motores_us[3], t->saturado ? " SAT" : "", (unsigned long)t->ms_sin_control, bat,

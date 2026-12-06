@@ -45,9 +45,17 @@ typedef struct {
     vec3_t f_lp;                        /* R6F-05: f filtrada (su módulo da el desvío de 1 g) */
     vec3_t w_lp;                        /* R6F-05: giro filtrado igual (la vibración no cuenta como giro) */
     float giro_lp;                      /* R6F-05: módulo del giro filtrado (giro sostenido) */
+    float guinada_lp;                   /* R7F-06: |r| filtrado (~1 s): giro coordinado sostenido */
+    float t_quieto_s;                   /* R7F-06: tiempo quieto acumulado (aprendiendo el sesgo) */
+    bool sesgo_listo;                   /* R7F-06: ya estuvo quieto KALMAN_SESGO_LISTO_S: la órbita puede ignorar el acelerómetro */
     float factor_r;                     /* R6F-05: último factor de la R adaptativa (diagnóstico) */
+    float g_ref;                        /* R7F-07: |f| quieto (escala del chip): el desvío se mide contra esto */
+    uint32_t muestras_malas;            /* R7F-08: muestras con NaN/Inf descartadas (se reporta) */
 } estimador_t;
 
+/* R7F-10: Q, R > 0 y finitos; acel_tol_g = 0 o en [0.001, 0.2] g; giro_ref_dps = 0 o en [0.1, 50] °/s
+ * (los rangos de Kconfig). Lo usa ajustes_nvs.c al leer el blob "kalman". */
+bool kalman_ajuste_valido(const kalman_ajuste_t *k);
 void estimador_iniciar(estimador_t *e, const kalman_ajuste_t *ajuste);
 void estimador_fijar_ajuste(estimador_t *e, const kalman_ajuste_t *ajuste);
 /* La primera muestra inicia los ángulos desde el acelerómetro (no desde 0). */

@@ -56,27 +56,39 @@ lo leen y no lo cambian. Máquina: **`v1m_01`** (Kconfig `DRON_MACHINE_NAME`).
   `fin_pendiente` = se abortó en vuelo y se quita al aterrizar; `distancia_m`/`altura_m` solo vigilando.
 - Misiones (R2F-07): `iniciar_mision` solo con el dron desarmado (demostración, además, en modo banco); `abortar_mision` con el
   dron armado solo del dueño de las palancas. `armar` se rechaza mientras una versión OTA no esté confirmada (R2F-05).
-- R6 (R6F-01..04): **sin barómetro sano no se arma en modo vuelo** (presente, con dato fresco y sin repetir la misma
-  lectura exacta más de 1 s): `armar` se rechaza con `armar: sin barometro (modo vuelo)` en `estado_dron`. En modo banco sí
-  arma. Sin barómetro la altura no es observable y cualquier estimación en vuelo (flotar medido, escala del acelerómetro,
-  corrientes) se puede engañar: el failsafe no podría garantizar ni bajar suave ni no subir.
+- R6 (R6F-01..04) + R7F-01/02: **sin barómetro sano no se arma en modo vuelo, ni se queda armado en tierra**. Sano =
+  presente, con dato fresco, sin repetir la misma lectura exacta más de 1 s y moviéndose al menos 4 mm en cada ventana de 2 s
+  (un MS5607/MS5611 real tiene ruido de cm; "congelado con ruido mínimo" no pasa). `armar` se rechaza con
+  `armar: sin barometro (modo vuelo)`; si el baro se cae ya armado pero antes de despegar, se desarma con
+  `sin barometro: desarmado en tierra` (ambos en `estado_dron`). En modo banco sí arma. En vuelo, un baro que se congela
+  con ruido mínimo se trata como caído hasta desarmar. Sin barómetro la altura no es observable y cualquier estimación en vuelo
+  (flotar medido, escala del acelerómetro, corrientes) se puede engañar.
+- Con baro, el integrador del lazo de bajada tiene piso (mitad del menor flotar conocido) salvo en la sonda, apoyado o si el
+  propio baro lo ve subir (R7F-01). Si el baro falta MENOS de 1.5 s dentro de un failsafe con baro, se mantiene el acelerador
+  (sin subir) y, si vuelve, sigue el lazo con baro (R7F-05).
 - Failsafe si el barómetro falla EN EL AIRE (único caso sin baro): motivo `failsafe: sin barometro, bajada fija` y acelerador
-  MONÓTONO NO CRECIENTE: arranca en 0.95 × mín(flotar configurado, flotar aprendido con el baro en vuelo) (0.90 × mín(configurado,
-  media del piloto) si no llegó a aprender), baja 0.4 % de ese valor por segundo (10 %/s mientras el acelerómetro lo ve
-  subir, corriente ascendente) hasta el 80 % y ahí se queda; la sonda de suelo baja más (25 %) y vuelve, como mucho, a ese
-  plan. Aunque el baro vuelva, sigue así hasta desarmar. **Velocidad de toque, peor caso** (arrastre vertical 0.05
-  m/s² por (m/s)², el de los arneses): medido en el PRIMER contacto (auditoría R7F-04: la
-  cifra anterior de ≤ 2.6 m/s medía el último rebote): en los 78 escenarios del arnés r6 con el baro cayendo en el aire,
-  mediana 4.4 m/s y máximo 8.4 m/s (76 de 78 pasan de 3 m/s; el LiDAR no lo cambia); con poco arrastre y batería cayendo,
-  hasta ~10.8 m/s. Es un aterrizaje DURO que puede dañar tren o hélices: el baro sano es requisito de vuelo. Se acepta un toque
-  más duro antes que cualquier subida sin fin.
-- Kalman adaptativo (R6F-05): la R del acelerómetro se multiplica por 1 + (desvío de |f| de 1 g / tol)² + (giro sostenido /
+  MONÓTONO NO CRECIENTE: arranca en 0.95 × mín(flotar configurado, flotar aprendido con el baro en vuelo); sin flotar aprendido,
+  0.90 × mín(configurado, media del piloto, acelerador del piloto PROYECTADO cos φ·cos θ con el baro quieto) (R7F-03); baja
+  0.4 % de ese valor por segundo (10 %/s mientras el acelerómetro lo ve subir) hasta el 80 % y ahí se queda; la sonda de suelo
+  baja más (25 %) y vuelve, como mucho, a ese plan. Aunque el baro vuelva, sigue así hasta desarmar. **R7F-04: con LiDAR
+  válido** (< 8 m) y el suelo acercándose a más de 0.6 m/s, se frena con la velocidad DEL LIDAR (hasta 1.2 × el flotar): solo
+  mientras baja, así no puede subir. **Velocidad del PRIMER toque** (arrastre vertical 0.05 m/s² por (m/s)², el de los
+  arneses; arnés r7, baro cayendo en el aire): sin LiDAR 4.5-7.3 m/s (mediana ~5); con LiDAR 1.4-4.8 m/s (a 120 m el LiDAR
+  ve el suelo tarde); peor caso medido 9.2 m/s (dron 7 % más pesado que el configurado, batería perdiendo 12 %/min y poco
+  arrastre: a esa altura ni el 100 % de acelerador lo sostiene). Es un aterrizaje DURO que puede dañar tren o hélices: el
+  baro sano es requisito de vuelo. Se acepta un toque más duro antes que cualquier subida sin fin.
+- Kalman adaptativo (R6F-05, R7F-06/07/08): la R del acelerómetro se multiplica por 1 + (desvío de |f| / tol)² + (giro sostenido /
   giro_ref)² (defectos 0.01 g y 2 °/s, Kconfig `DRON_KALMAN_ACEL_TOL_MG` / `DRON_KALMAN_GIRO_REF_DDPS`, también en el blob NVS
-  "kalman") y la guiñada se acopla con la cinemática de Euler. **Medición con un registro de vuelo** antes de cambiarlos:
-  grabar a 1 kHz el giro, el acelerómetro y la actitud del Kalman (modo banco + telemetría `comparacion`, o el log de vuelo) en
-  (a) estacionario 30 s, (b) círculos de 10-20° y (c) cruceros sostenidos; comparar el alabeo/cabeceo con una referencia
-  (vídeo con horizonte, o el GPS: en crucero estable la inclinación ≈ atan(arrastre/peso)). Si en (b)/(c) el Kalman se va
-  hacia 0° (tira al acelerómetro), bajar la tolerancia; si en (a) tarda en corregir el sesgo del giro, subirla.
+  "kalman", rangos 0 o 0.001-0.2 g y 0 o 0.1-50 °/s; un blob del formato anterior, solo Q y R, se acepta con la adaptación de
+  Kconfig). El desvío se mide contra el |f| quieto del chip (aprendido apoyado al armar; un error de escala de ±4 % ya no deja
+  la R alta en reposo). La guiñada se acopla con la cinemática de Euler y, en un giro COORDINADO sostenido (guiñada > 5 °/s
+  filtrada con > 5° de inclinación, después de 3 s quieto al armar), el acelerómetro no corrige: manda el giro. Una muestra NaN/Inf
+  no entra a los filtros; se cuenta (`nan` en la línea de estado del monitor serie). **Medición con un registro de vuelo** antes
+  de cambiarlos: grabar a 1 kHz el giro, el acelerómetro y la actitud del Kalman (modo banco + telemetría `comparacion`, o el log
+  de vuelo) en (a) estacionario 30 s, (b) círculos de 10-20° con y sin guiñada y (c) cruceros sostenidos; comparar el
+  alabeo/cabeceo con una referencia (vídeo con horizonte, o el GPS: en crucero estable la inclinación ≈ atan(arrastre/peso)).
+  Si en (b)/(c) el Kalman se va hacia 0° (tira al acelerómetro), bajar la tolerancia; si en (a) tarda en corregir el sesgo del
+  giro, subirla.
 - R5F-06: si OTRO panel aborta la misión con el dron desarmado (R4F-08), el dron queda sin geocerca y quien iba a volar puede
   no saberlo. Por eso el PRIMER `armar` en modo vuelo después de un abortar ajeno se rechaza con el motivo
   `armar: mision abortada por otro; arma de nuevo` (sale en `estado_dron`); el siguiente `armar` confirma y pasa (volar
@@ -85,7 +97,8 @@ lo leen y no lo cambian. Máquina: **`v1m_01`** (Kconfig `DRON_MACHINE_NAME`).
   R4F-08 necesita que otro pueda quitar una misión cuyo dueño no vuelve. Los roles (quién puede abortar lo ajeno) son de la API.
   R6F-07: el aviso solo lo consume la CONFIRMACIÓN del panel avisado: se rechaza el primer `armar` de cada `from` y pasa el
   siguiente `armar` del MISMO `from`; si otro panel (el que abortó o un tercero) arma en medio, al piloto le vuelve a llegar
-  el aviso.
+  el aviso. R7F-09: un panel sin `from` ("") también confirma con su segundo `armar`; y un `modo vuelo` que este enlace ya
+  encoló (en los últimos 500 ms) cuenta como vuelo aunque la telemetría todavía diga banco.
 - `comparacion` va siempre (en modo banco es lo que se mira para ajustar Q y R).
 - Sensores (28-nov, cableado de `Examples/Dron_telemetria_ws`, Kconfig `DRON_BAROMETRO/GPS/LIDAR`): mismos bloques
   que el ejemplo. `barometer` solo con referencia del suelo tomada; `gps` siempre que el GPS responda (sin fix:

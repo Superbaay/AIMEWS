@@ -76,6 +76,13 @@ static void limpiar_vuelo(armado_t *a)
     a->fs_flotar_med = 0.0f;
     a->flotar_aprendido = a->t_flotar_s = 0.0f;
     a->h_despegue = NAN;
+    baro_vigia_iniciar(&a->baro_vigia);
+    a->baro_falso = false;
+    a->fs_sin_baro_s = 0.0f;
+    a->fs_baro_visto = false;
+    a->flotar_proy = a->t_proy_s = 0.0f;
+    a->lidar_prev = NAN;
+    a->vz_lidar = 0.0f;
     a->fs_sb = false;
     a->fs_sb_u0 = a->fs_sb_u = 0.0f;
     a->baro_ok = false;
@@ -134,6 +141,33 @@ void armado_configurar(armado_t *a, const ajustes_armado_t *c)
     if (c->banco_acelerador_max >= 0.0f && c->banco_acelerador_max <= 1.0f) d.banco_acelerador_max = c->banco_acelerador_max;
     d.bateria_aterrizar = c->bateria_aterrizar;
     a->ajustes = d;
+}
+
+void baro_vigia_iniciar(baro_vigia_t *b)
+{
+    b->t_s = 0.0f;
+    b->vmin = b->vmax = 0.0f;
+    b->quieto = false;
+}
+
+bool baro_vigia_paso(baro_vigia_t *b, bool valido, float altura_m, float dt_s)
+{
+    if (!valido || !isfinite(altura_m)) {
+        b->t_s = 0.0f;   /* (sin dato lo juzgan otros: listo / trabado exacto) */
+        return b->quieto;
+    }
+    if (b->t_s <= 0.0f) {
+        b->vmin = b->vmax = altura_m;
+    } else {
+        if (altura_m < b->vmin) b->vmin = altura_m;
+        if (altura_m > b->vmax) b->vmax = altura_m;
+    }
+    b->t_s += dt_s;
+    if (b->t_s >= BARO_VENTANA_S) {
+        b->quieto = (b->vmax - b->vmin) < BARO_RANGO_MIN_M;
+        b->t_s = 0.0f;
+    }
+    return b->quieto;
 }
 
 float armado_flotar_estimado(float peso_g, float empuje_comun_g)
@@ -318,7 +352,19 @@ static bool entrar_failsafe(armado_t *a, const entradas_armado_t *e, const char 
     a->fs_base_min = 0.0f;
     /* R6: flotar "medido" para el caso sin barómetro: el aprendido con el baro si hay; si no, la
      * media del piloto (ya en fs_ref). */
-    a->fs_flotar_med = a->t_flotar_s >= FS_FLOTAR_MIN_S ? a->flotar_aprendido : a->fs_ref;
+    if (a->t_flotar_s >= FS_FLOTAR_MIN_S) {
+        a->fs_flotar_med = a->flotar_aprendido;
+    } else {
+        /* R7F-03: sin flotar aprendido, el MENOR entre la media del piloto y su acelerador
+         * proyectado en la vertical con el baro quieto (en crucero o subiendo, el piloto lleva de
+         * más: tomarlo tal cual podía dejar la bajada fija sobre el flotar real). */
+        a->fs_flotar_med = a->fs_ref;
+        if (a->t_proy_s >= 1.0f && a->flotar_proy > 0.0f && a->flotar_proy < a->fs_flotar_med) a->fs_flotar_med = a->flotar_proy;
+    }
+    a->fs_sin_baro_s = 0.0f;
+    a->fs_baro_visto = a->baro_ok;
+    a->lidar_prev = NAN;
+    a->vz_lidar = 0.0f;
     if (a->fs_retencion && a->t_ref_aire_s >= FS_PILOTO_MIN_S && a->ref_aire > 0.0f) {
         /* R5F-01/04: el "1 g en vuelo" ya se midió volando: no hace falta retención. */
         const float c = cero_acel(a);
@@ -384,6 +430,17 @@ static void aprender_flotar(armado_t *a, const entradas_armado_t *e, float dt_s)
     if (!a->baro_ok || !a->baro_f_ini || !a->acel_f_ini || !isfinite(e->alabeo) || !isfinite(e->cabeceo)) return;
     if (!isfinite(a->h_despegue)) a->h_despegue = a->h_baro_f;   /* primer dato tras despegar */
     if (a->h_baro_f - a->h_despegue < FS_FLOTAR_ALTURA_M) return;
+    /* R7F-03: versión menos exigente (cualquier inclinación < 35°, con maniobra) pero también con el
+     * baro diciendo que no sube ni baja: el acelerador del piloto PROYECTADO en la vertical. */
+    if (fabsf(a->vz_baro) < 2.0f * FS_FLOTAR_VZ_MS && fabsf(e->alabeo) < 35.0f && fabsf(e->cabeceo) < 35.0f) {
+        const float d2rp = 3.14159265f / 180.0f;
+        float up = acotar(e->acelerador, 0.0f, 1.0f) * cosf(e->alabeo * d2rp) * cosf(e->cabeceo * d2rp);
+        if (up > 0.05f) {
+            if (a->t_proy_s <= 0.0f) a->flotar_proy = up;
+            else a->flotar_proy += (up - a->flotar_proy) * (dt_s / (FS_FLOTAR_TAU_S + dt_s));
+            a->t_proy_s += dt_s;
+        }
+    }
     if (fabsf(a->vz_baro) > FS_FLOTAR_VZ_MS || fabsf(a->vz_f) > FS_FLOTAR_VZ_MS) return;
     if (fabsf(e->alabeo) > FS_FLOTAR_INCL_GRADOS || fabsf(e->cabeceo) > FS_FLOTAR_INCL_GRADOS) return;
     if (a->giro_f > FS_FLOTAR_GIRO_DPS) return;
@@ -547,6 +604,23 @@ static float paso_failsafe(armado_t *a, const entradas_armado_t *e, float dt_s)
     }
     if (!a->fs_sonda) a->fs_t_sin_sonda_s += dt_s;
 
+    /* R7F-04: velocidad vertical del LiDAR (frena sin baro cerca del suelo). */
+    if (lidar && isfinite(a->lidar_prev)) {
+        float vl = (e->suelo_m - a->lidar_prev) / dt_s;
+        if (isfinite(vl)) a->vz_lidar += (vl - a->vz_lidar) * (dt_s / (FS_TAU_VZ_LIDAR_S + dt_s));
+    } else if (!lidar) {
+        a->vz_lidar = 0.0f;
+    }
+    a->lidar_prev = lidar ? e->suelo_m : NAN;
+    /* R7F-05: tiempo sin baro dentro de un failsafe que lo tenía (gracia antes de la bajada fija). */
+    if (a->baro_ok) {
+        a->fs_sin_baro_s = 0.0f;
+        a->fs_baro_visto = true;
+    } else {
+        a->fs_sin_baro_s += dt_s;
+    }
+    const bool gracia = !a->baro_ok && !a->fs_sb && !a->baro_falso && a->fs_baro_visto && a->fs_sin_baro_s < FS_BARO_GRACIA_S;
+
     /* ---- indicios de contacto ---- */
     /* (y sobre lo que da el propio acelerador: un escalón del lazo en el aire no es un golpe) */
     const float esperado = a->fs_ref > 0.0f ? ref_vuelo(a) * a->acelerador_failsafe / a->fs_ref : 0.0f;
@@ -579,6 +653,10 @@ static float paso_failsafe(armado_t *a, const entradas_armado_t *e, float dt_s)
         avanzar_rampa(a, a->fs_base, dt_s);
         acel = a->acelerador_failsafe;
         a->fs_integral = acel;
+    } else if (gracia) {
+        /* R7F-05: el baro faltó hace menos de FS_BARO_GRACIA_S: se mantiene el acelerador (no sube)
+         * esperando que vuelva; si no vuelve, bajada fija. */
+        acel = a->acelerador_failsafe < a->fs_integral ? a->acelerador_failsafe : a->fs_integral;
     } else if (!a->baro_ok || a->fs_sb) {
         /* R6: barómetro caído (en el aire; sin él no se arma en modo vuelo). Acelerador MONÓTONO
          * NO CRECIENTE (ver armado.h, FS_SB_*). Se queda así aunque el baro vuelva: subir de
@@ -605,6 +683,15 @@ static float paso_failsafe(armado_t *a, const entradas_armado_t *e, float dt_s)
         if (a->fs_sb_u < FS_SB_PISO_FRAC * a->fs_sb_u0) a->fs_sb_u = FS_SB_PISO_FRAC * a->fs_sb_u0;
         acel = a->fs_sb_u;
         a->fs_integral = acel;
+        /* R7F-04: el LiDAR ve el suelo acercarse rápido: se frena con SU velocidad (no con una
+         * estimación): solo mientras baja más rápido que FS_SB_LIDAR_VEL_MS, así no puede subir. */
+        if (lidar && e->suelo_m < FS_SB_LIDAR_M && a->vz_lidar < -FS_SB_LIDAR_VEL_MS && !a->fs_sonda && !a->fs_contacto) {
+            float kpl = FS_SB_LIDAR_KP * a->fs_ref / (FS_G * FS_TAU_LAZO_S);
+            float u_fr = a->fs_sb_u + kpl * (-FS_SB_LIDAR_OBJ_MS - a->vz_lidar);
+            float tope_l = FS_MAX_SOBRE_FLOTAR * a->fs_ref;
+            if (u_fr > tope_l) u_fr = tope_l;
+            if (u_fr > acel) acel = u_fr;
+        }
     } else {
         /* PI de velocidad vertical con barómetro, ganancia escalada al acelerador de flotar:
          * dv/dt ≈ g * dacel / flotar. */
@@ -641,8 +728,15 @@ static float paso_failsafe(armado_t *a, const entradas_armado_t *e, float dt_s)
          * integrador baja FS_SUBE_KI veces más rápido: el empuje de flotar lo sube con el aire. */
         float ki_x = (a->vz_f > FS_SUBE_MS && a->vz_baro > FS_SUBE_BARO_MS) ? FS_SUBE_KI : 1.0f;
         if (!a->fs_sonda && !(a->fs_contacto && error > 0.0f)) a->fs_integral += ki_x * ki * error * dt_s;
-        a->fs_integral = acotar(a->fs_integral, 0.0f, tope);
-        acel = acotar(a->fs_integral + kp * error, 0.0f, tope);
+        /* R7F-01: piso (mitad del menor flotar conocido): un baro que se equivoca hacia arriba ya no
+         * lleva el integrador a 0. Sin piso si el baro lo ve subir (corriente), en la sonda o apoyado. */
+        float menor = a->fs_ref;
+        if (c->acelerador_flotar > 0.0f && c->acelerador_flotar < menor) menor = c->acelerador_flotar;
+        if (a->t_flotar_s >= FS_FLOTAR_MIN_S && a->flotar_aprendido < menor) menor = a->flotar_aprendido;
+        float piso = (a->fs_sonda || a->fs_contacto || a->vz_baro > FS_SUBE_BARO_MS) ? 0.0f : FS_PISO_BARO_FRAC * menor;
+        if (piso > tope) piso = tope;
+        a->fs_integral = acotar(a->fs_integral, piso, tope);
+        acel = acotar(a->fs_integral + kp * error, piso, tope);
     }
 
     /* ---- ¿en tierra? ---- */
@@ -746,7 +840,9 @@ static void estimar_vertical(armado_t *a, const entradas_armado_t *e, float dt_s
         a->baro_igual_s = 0.0f;
         a->baro_ultimo = baro ? e->altura_m : NAN;
     }
-    a->baro_ok = baro && a->baro_igual_s < FS_BARO_CONGELADO_S;
+    /* R7F-01: congelado CON ruido (rango de 2 s < 4 mm): armado, queda caído hasta desarmar. */
+    if (baro_vigia_paso(&a->baro_vigia, baro, e->altura_m, dt_s) && a->estado != VUELO_DESARMADO) a->baro_falso = true;
+    a->baro_ok = baro && a->baro_igual_s < FS_BARO_CONGELADO_S && !a->baro_falso;
 
     /* Velocidad SOLO del barómetro (la usa la sonda: no depende del acelerómetro). */
     if (a->baro_ok) {

@@ -138,6 +138,7 @@ typedef struct {
     bool baro_tomando_cero;             /* cero_altura en curso: no se arma (R3F-12) */
     float baro_previo;                  /* R6: última altura leída, para ver si el baro está trabado */
     uint32_t baro_igual_ms;             /* R6: ms con la misma lectura exacta */
+    baro_vigia_t baro_vigia;            /* R7F-01: congelado con ruido (rango de 2 s < 4 mm) */
 
     /* lectura del IMU */
     int temp_ref;
@@ -242,6 +243,7 @@ static void leer_sensores(void)
         v.baro_igual_ms = 0;
         v.baro_previo = v.baro_valido ? s.baro.altura_m : NAN;
     }
+    baro_vigia_paso(&v.baro_vigia, v.baro_valido, s.baro.altura_m, (float)CADA_MS_SENSORES * LAZO_DT_S);
     v.altura_m = s.baro.altura_m;
     v.lidar_valido = s.con_lidar && s.lidar.listo && s.lidar.valido && isfinite(s.lidar.distancia_m);
     v.suelo_m = s.lidar.distancia_m;
@@ -377,10 +379,11 @@ static void aplicar_tabla(const tabla_empuje_t *t)
     configurar_armado();
 }
 
-/* R6: barómetro presente, con dato fresco y que no está trabado. */
+/* R6/R7F-01: barómetro presente, con dato fresco, que no repite la lectura exacta y que en la
+ * última ventana de 2 s se movió al menos BARO_RANGO_MIN_M (no está congelado con ruido mínimo). */
 static bool baro_sano(void)
 {
-    return v.baro_valido && v.baro_igual_ms < BARO_TRABADO_MS;
+    return v.baro_valido && v.baro_igual_ms < BARO_TRABADO_MS && !v.baro_vigia.quieto;
 }
 
 static void atender_comando(const comando_vuelo_t *c, const entradas_armado_t *e, int64_t ahora_us)
@@ -527,6 +530,7 @@ static void publicar(void)
     t->lazo_hz = v.lazo_hz;
     t->lazo_atraso_max_us = v.hueco_max_us;
     t->imu_errores_i2c = v.errores_i2c;
+    t->imu_muestras_malas = v.est.muestras_malas;
     /* L6-14: "tabla_empuje" = la tabla de NVS se USA (no solo es válida). */
     t->tabla_empuje_valida = v.fuente_empuje == FUENTE_EMPUJE_TABLA;
     t->fuente_empuje = v.fuente_empuje;
@@ -558,6 +562,14 @@ static void paso_de_vuelo(int64_t ahora_us)
     while (vuelo_tomar_comando(&cmd)) {
         atender_comando(&cmd, &e, ahora_us);
         llenar_entradas(&e);   /* el acelerador pudo cambiar al armar */
+    }
+
+    /* R7F-02: armado en tierra en modo vuelo (aún no despegó), el barómetro tiene que SEGUIR sano:
+     * si se cae entre el armar y el despegue, se desarma (no despega sin altura observable). */
+    if (v.arm.estado == VUELO_ARMADO && v.arm.modo == MODO_VUELO && !v.arm.despego && !baro_sano()) {
+        armado_desarmar(&v.arm, "sin barometro: desarmado en tierra");
+        sincronizar_armado(true);
+        llenar_entradas(&e);
     }
 
     /* 4) Transiciones automáticas. */

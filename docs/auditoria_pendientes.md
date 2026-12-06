@@ -27,15 +27,20 @@ Todos corregidos (sin pendientes de la app):
 Pruebas: API/tests/test_auditoria_r10.py, test_auditoria_r10_herramientas.py, sitio_web/pruebas/r10_correcciones.test.mjs,
 lanzador_aimews/pruebas_lanzador.py (r10a07_*).
 
-## Firmware real (R7, enbedded/Dron)
-- R7F-01 MEDIO: baro congelado con ruido mínimo o puerto tapado pasa como "sano".
-- R7F-02 MEDIO: el baro solo se exige al armar; si muere antes de despegar, despega.
-- R7F-03 MEDIO: sin flotar aprendido, la bajada fija parte del acelerador del piloto (puede subir 13–54 m).
-- R7F-04 MEDIO: toque sin baro real = mediana 4.4 m/s, máx. ~10.8 m/s (ya corregido en PROTOCOLO.md).
-- R7F-05 MEDIO: una falla de 0.4 s del baro en failsafe lo deja en bajada fija.
-- R7F-06 MEDIO: Kalman en órbita sostenida 12–38° de error → ajustar con registro de vuelo (PROTOCOLO.md).
-- R7F-07..10 BAJO: deriva térmica con acelerómetro descalibrado, NaN apaga la confianza adaptativa,
-  "from" vacío en el aviso de abortar ajeno, rangos NVS del Kalman.
+## Firmware real (R7, enbedded/Dron) — corregido en la ronda R7 (falta solo lo marcado "pendiente")
+- ~~R7F-01 MEDIO: baro congelado con ruido mínimo pasa como "sano".~~ RESUELTO: rango de 2 s < 4 mm = trabado (al armar, en
+  tierra y en vuelo); piso del integrador con baro. Pendiente: un puerto tapado con ruido normal sigue sin detectarse en
+  reposo (no se distingue de un baro sano quieto); en vuelo lo frena el piso del integrador.
+- ~~R7F-02 MEDIO: si el baro muere antes de despegar, despega.~~ RESUELTO: armado en tierra sin baro sano se desarma.
+- ~~R7F-03 MEDIO: sin flotar aprendido, la bajada fija parte del acelerador del piloto.~~ RESUELTO: mínimo con el acelerador
+  proyectado (cos φ·cos θ) con el baro quieto.
+- R7F-04 MEDIO: toque sin baro. MEJORADO: con LiDAR frena con su velocidad (1.4-4.8 m/s en vez de 4.5-7.3); sin LiDAR sigue
+  siendo un toque duro (documentado en PROTOCOLO.md). Pendiente: medir en la placa.
+- ~~R7F-05 MEDIO: una falla de 0.4 s del baro en failsafe lo deja en bajada fija.~~ RESUELTO: gracia de 1.5 s.
+- R7F-06 MEDIO: Kalman en órbita sostenida. MEJORADO: en giro coordinado sostenido el acelerómetro no corrige (órbita 20°/15 °/s
+  tras armar quieto: 4.3° en vez de 13°). Pendiente: registro de vuelo real (PROTOCOLO.md "Kalman adaptativo").
+- ~~R7F-07..10 BAJO~~ RESUELTOS: |f| de referencia aprendido quieto, NaN/Inf descartados y contados, "from" vacío y modo
+  encolado en el aviso de abortar ajeno, rangos NVS del Kalman (ajustes_guardar_kalman quitada, blob viejo aceptado).
 
 ## En la placa (por USB)
 1. `idf.py -p COMx flash` y `python enbedded/tools/credenciales_dron.py grabar COMx` (la clave de la máquina ya se rotó).

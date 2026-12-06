@@ -136,7 +136,12 @@ typedef struct {
     float rms_acel;         /* error RMS del acelerómetro solo (referencia) */
 } resultado_giro_t;
 
-static resultado_giro_t corrida_giro(const kalman_ajuste_t *aj, FILE *csv)
+static resultado_giro_t corrida_giro_reposo(const kalman_ajuste_t *aj, FILE *csv, int reposo_ms);
+static resultado_giro_t corrida_giro(const kalman_ajuste_t *aj, FILE *csv) { return corrida_giro_reposo(aj, csv, 0); }
+
+/* reposo_ms: antes de moverse, quieto (con el mismo sesgo) ese tiempo: como en el dron, que se arma
+ * apoyado; con la R adaptativa (R7F-06) el sesgo se aprende quieto y en maniobra se congela. */
+static resultado_giro_t corrida_giro_reposo(const kalman_ajuste_t *aj, FILE *csv, int reposo_ms)
 {
     const int pasos = 60000;
     const float sesgo = 0.5f, amp = 20.0f, w = 2.0f * PI_F * 0.2f;
@@ -147,6 +152,11 @@ static resultado_giro_t corrida_giro(const kalman_ajuste_t *aj, FILE *csv)
     double suma_sesgo = 0, se_k = 0, se_c = 0, se_a = 0;   /* acumuladores en double: solo en la PC */
     int n_sesgo = 0, n_err = 0;
     if (csv) fprintf(csv, "t,verdadero,acelerometro,kalman,complementario,sesgo_kalman\n");
+    for (int i = 0; i < reposo_ms; i++) {
+        muestra_imu_t m0 = { .acel_g = gravedad_frd(3.0f * lcg_uniforme(), 0.0f, 1.0f),
+                             .giro_dps = { sesgo + 0.3f * lcg_uniforme(), 0.0f, 0.0f } };
+        estimador_paso(&e, &m0, DT);
+    }
 
     for (int i = 0; i < pasos; i++) {
         float t = (float)i * DT;
@@ -194,7 +204,7 @@ static void prueba_kalman_giro_con_sesgo(void)
     /* Mismo movimiento con los valores de PARTIDA del contrato: solo se informa
      * (están pensados para el ruido real, aún sin medir; la Fase 2 los ajusta). */
     const kalman_ajuste_t defecto = KALMAN_AJUSTE_DEFECTO;
-    resultado_giro_t d = corrida_giro(&defecto, NULL);
+    resultado_giro_t d = corrida_giro_reposo(&defecto, NULL, 10000);   /* 10 s apoyado al armar */
     printf("  giro (KALMAN_AJUSTE_DEFECTO):  sesgo %.3f °/s | RMS kalman %.3f°, complementario %.3f°\n",
            (double)d.sesgo_medio, (double)d.rms_kalman, (double)d.rms_comp);
     REVISAR(isfinite(d.rms_kalman) && d.rms_kalman < r.rms_acel);
@@ -328,6 +338,67 @@ static void prueba_aceleracion_sostenida(void)
     REVISAR(err_con < 0.7f * err_sin);   /* (solo por |f|; con giro sostenido, círculo, baja mucho más) */
 }
 
+/* R7F-08: una muestra con NaN no deja ningún filtro en NaN (y se cuenta). */
+static void prueba_nan(void)
+{
+    estimador_t e;
+    estimador_iniciar(&e, NULL);
+    muestra_imu_t m = { .acel_g = { 0.0f, 0.0f, -1.05f }, .giro_dps = { 0.0f, 0.0f, 0.0f } };
+    for (int i = 0; i < 3000; i++) {
+        muestra_imu_t mm = m;
+        if (i == 1000) mm.acel_g.x = NAN;
+        if (i == 1500) mm.giro_dps.y = INFINITY;
+        estimador_paso(&e, &mm, DT);
+    }
+    REVISAR(isfinite(e.f_lp.x) && isfinite(e.w_lp.y) && isfinite(e.factor_r) && isfinite(e.alabeo.angulo));
+    REVISAR(e.muestras_malas == 2);
+    /* R7F-07: escala 1.05 quieto: la referencia de |f| la aprende y la R adaptativa vuelve a ~1 */
+    REVISAR(fabsf(e.g_ref - 1.05f) < 0.01f && e.factor_r < 2.0f);
+}
+
+/* R7F-10: rangos del ajuste (los de Kconfig) */
+static void prueba_ajuste_valido(void)
+{
+    kalman_ajuste_t k = KALMAN_AJUSTE_DEFECTO;
+    REVISAR(kalman_ajuste_valido(&k));
+    k.acel_tol_g = 0.0f; k.giro_ref_dps = 0.0f; REVISAR(kalman_ajuste_valido(&k));   /* sin adaptación */
+    k.acel_tol_g = 1e-6f; REVISAR(!kalman_ajuste_valido(&k));
+    k.acel_tol_g = 0.3f; REVISAR(!kalman_ajuste_valido(&k));
+    k.acel_tol_g = 0.01f; k.giro_ref_dps = 0.05f; REVISAR(!kalman_ajuste_valido(&k));
+    k.giro_ref_dps = 60.0f; REVISAR(!kalman_ajuste_valido(&k));
+    k.giro_ref_dps = 2.0f; k.r_medida = NAN; REVISAR(!kalman_ajuste_valido(&k));
+}
+
+/* R7F-06: órbita coordinada (20°, guiñada 15 °/s, 60 s) tras armar quieto: el acelerómetro "ve
+ * nivelado" (el empuje va por el eje del cuerpo); en órbita no corrige y manda el giro con Euler. */
+static void prueba_orbita(void)
+{
+    estimador_t e;
+    estimador_iniciar(&e, NULL);
+    const float bank = 20.0f, psi_p = 15.0f;
+    float emax = 0.0f;
+    for (int i = 0; i < 70000; i++) {
+        float t = (float)i * DT;
+        float tr = t - 10.0f;   /* 10 s quieto (armado) */
+        float k = tr < 0.0f ? 0.0f : (tr < 2.0f ? tr / 2.0f : 1.0f);
+        float fi = bank * k, rate = psi_p * k, dfi = (tr >= 0.0f && tr < 2.0f) ? bank / 2.0f : 0.0f;
+        muestra_imu_t m;
+        /* empuje por el eje del cuerpo (giro coordinado, sin arrastre): f = (0, 0, -1/cos fi) */
+        m.acel_g = tr < 0.0f ? gravedad_frd(0.0f, 0.0f, 1.0f) : (vec3_t){ 0.0f, 0.0f, -1.0f / cosf(fi * G2R) };
+        /* tasas del cuerpo para fi' y psi' (theta = 0): p = fi', q = psi' sin fi, r = psi' cos fi */
+        m.giro_dps = (vec3_t){ dfi + 0.3f * lcg_uniforme(), rate * sinf(fi * G2R), rate * cosf(fi * G2R) };
+        estimador_paso(&e, &m, DT);
+        if (tr > 2.0f) {
+            actitud_t s;
+            estimador_kalman(&e, &s);
+            float err = fabsf(s.alabeo - fi);
+            if (err > emax) emax = err;
+        }
+    }
+    printf("  órbita 20°/15 °/s 60 s tras 10 s quieto: error máx %.2f°\n", (double)emax);
+    REVISAR(emax < 5.0f);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) {
@@ -343,6 +414,9 @@ int main(int argc, char **argv)
     CORRER(prueba_estimador_inicio);
     CORRER(prueba_guinada_acoplada);
     CORRER(prueba_aceleracion_sostenida);
+    CORRER(prueba_nan);
+    CORRER(prueba_ajuste_valido);
+    CORRER(prueba_orbita);
     if (archivo_csv) fclose(archivo_csv);
     return resultado_pruebas();
 }

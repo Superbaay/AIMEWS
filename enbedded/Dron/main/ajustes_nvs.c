@@ -35,6 +35,7 @@
 #include "nvs_flash.h"
 #include "pid.h"
 #include "mezclador.h"
+#include "actitud.h"
 
 static const char *TAG = "ajustes";
 
@@ -190,14 +191,11 @@ esp_err_t ajustes_guardar_empuje(const tabla_empuje_t *t)
     return guardar_blob(CLAVE_EMPUJE, &b, sizeof(b));
 }
 
-/* Q y R son varianzas: deben ser números positivos. Con 0 o negativos el Kalman
- * divide entre cero o "confía" infinitamente en un sensor. */
-static bool kalman_valido(const kalman_ajuste_t *k)
-{
-    return isfinite(k->q_angulo) && isfinite(k->q_sesgo) && isfinite(k->r_medida) && k->q_angulo > 0.0f
-           && k->q_sesgo > 0.0f && k->r_medida > 0.0f && isfinite(k->acel_tol_g) && k->acel_tol_g >= 0.0f
-           && isfinite(k->giro_ref_dps) && k->giro_ref_dps >= 0.0f;
-}
+/* Formato anterior a R6 (solo Q y R): se acepta y se completa con la adaptación de Kconfig. */
+typedef struct {
+    cabecera_t cab;
+    float q_angulo, q_sesgo, r_medida;
+} blob_kalman_v1_t;
 
 void ajustes_leer_kalman(kalman_ajuste_t *k)
 {
@@ -206,20 +204,31 @@ void ajustes_leer_kalman(kalman_ajuste_t *k)
     defecto.acel_tol_g = (float)CONFIG_DRON_KALMAN_ACEL_TOL_MG / 1000.0f;
     defecto.giro_ref_dps = (float)CONFIG_DRON_KALMAN_GIRO_REF_DDPS / 10.0f;
     blob_kalman_t b;
+    /* R7F-10: rangos completos (incluida la adaptación) en kalman_ajuste_valido (actitud.c). */
     bool ok = leer_blob(CLAVE_KALMAN, &b, sizeof(b)) && cabecera_ok(&b.cab, sizeof(b.k), CLAVE_KALMAN)
-              && kalman_valido(&b.k);
-    *k = ok ? b.k : defecto;
+              && kalman_ajuste_valido(&b.k);
+    if (ok) {
+        *k = b.k;
+    } else {
+        blob_kalman_v1_t v1;
+        kalman_ajuste_t k1 = defecto;
+        bool ok1 = leer_blob(CLAVE_KALMAN, &v1, sizeof(v1)) && cabecera_ok(&v1.cab, 3u * sizeof(float), CLAVE_KALMAN);
+        if (ok1) {
+            k1.q_angulo = v1.q_angulo;
+            k1.q_sesgo = v1.q_sesgo;
+            k1.r_medida = v1.r_medida;
+            ok1 = kalman_ajuste_valido(&k1);
+        }
+        *k = ok1 ? k1 : defecto;
+        ok = ok1;
+    }
     ESP_LOGI(TAG, "Kalman %s (Q_ang %.4g, Q_sesgo %.4g, R %.4g, tol |f| %.3f g, giro ref %.1f dps)",
              ok ? "leído de NVS" : "por defecto", (double)k->q_angulo, (double)k->q_sesgo, (double)k->r_medida,
              (double)k->acel_tol_g, (double)k->giro_ref_dps);
 }
 
-esp_err_t ajustes_guardar_kalman(const kalman_ajuste_t *k)
-{
-    if (!kalman_valido(k)) return ESP_ERR_INVALID_ARG;
-    blob_kalman_t b = {.cab = cabecera(sizeof(b.k)), .k = *k};
-    return guardar_blob(CLAVE_KALMAN, &b, sizeof(b));
-}
+/* R7F-10: ajustes_guardar_kalman no tenía llamador (el panel no manda Q/R): se quitó. El blob
+ * "kalman" lo escribe quien ajuste el Kalman con un registro de vuelo (PROTOCOLO.md). */
 
 /* ------------------------------------------------------------- credenciales
  * Auditoría R1 L5-07: con las contraseñas en Kconfig, cada .bin que se sube para OTA

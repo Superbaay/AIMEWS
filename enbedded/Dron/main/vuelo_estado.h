@@ -74,6 +74,7 @@ typedef struct {
     float lazo_hz;              /* pasos del último segundo */
     uint32_t lazo_atraso_max_us;
     uint32_t imu_errores_i2c;
+    uint32_t imu_muestras_malas;    /* R7F-08: muestras con NaN/Inf que el estimador descartó */
     float v_bateria;            /* V; < 0 = sin medida */
     bool tabla_empuje_valida;   /* la tabla de NVS se USA (fuente_empuje == TABLA), no solo "es válida" */
     fuente_empuje_t fuente_empuje;

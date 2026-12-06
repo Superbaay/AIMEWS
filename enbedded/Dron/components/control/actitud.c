@@ -147,6 +147,17 @@ float kalman_paso(kalman_eje_t *k, const kalman_ajuste_t *aj, float giro_dps, fl
  *  Estimador completo
  * ------------------------------------------------------------------------- */
 
+bool kalman_ajuste_valido(const kalman_ajuste_t *k)
+{
+    if (k == NULL) return false;
+    if (!(isfinite(k->q_angulo) && k->q_angulo > 0.0f)) return false;
+    if (!(isfinite(k->q_sesgo) && k->q_sesgo > 0.0f)) return false;
+    if (!(isfinite(k->r_medida) && k->r_medida > 0.0f)) return false;
+    if (!(k->acel_tol_g == 0.0f || (k->acel_tol_g >= 0.001f && k->acel_tol_g <= 0.2f))) return false;
+    if (!(k->giro_ref_dps == 0.0f || (k->giro_ref_dps >= 0.1f && k->giro_ref_dps <= 50.0f))) return false;
+    return true;
+}
+
 void estimador_iniciar(estimador_t *e, const kalman_ajuste_t *ajuste)
 {
     memset(e, 0, sizeof(*e));
@@ -174,11 +185,25 @@ static bool acelerometro_confiable(const vec3_t *f)
     return g >= ACEL_G_MIN && g <= ACEL_G_MAX;
 }
 
+static bool vec_finito(const vec3_t *v)
+{
+    return isfinite(v->x) && isfinite(v->y) && isfinite(v->z);
+}
+
 void estimador_paso(estimador_t *e, const muestra_imu_t *m, float dt)
 {
-    float alabeo_acel, cabeceo_acel;
-    angulos_acelerometro(&m->acel_g, &alabeo_acel, &cabeceo_acel);
-    bool confiable = acelerometro_confiable(&m->acel_g);
+    /* R7F-08: una muestra con NaN/Inf no entra a ningún filtro (si no, los deja en NaN para
+     * siempre); se cuenta en muestras_malas. Sin giro válido no se integra nada; sin acelerómetro
+     * válido se integra el giro sin corregir. */
+    const bool acel_ok = vec_finito(&m->acel_g);
+    if (!vec_finito(&m->giro_dps) || (!e->iniciado && !acel_ok)) {
+        e->muestras_malas++;
+        return;
+    }
+    if (!acel_ok) e->muestras_malas++;
+    float alabeo_acel = 0.0f, cabeceo_acel = 0.0f;
+    if (acel_ok) angulos_acelerometro(&m->acel_g, &alabeo_acel, &cabeceo_acel);
+    bool confiable = acel_ok && acelerometro_confiable(&m->acel_g);
 
     if (!e->iniciado) {
         /* Primera muestra: arrancar desde el acelerómetro y no desde 0. Si el dron
@@ -195,6 +220,7 @@ void estimador_paso(estimador_t *e, const muestra_imu_t *m, float dt)
         e->w_lp = m->giro_dps;
         e->giro_lp = 0.0f;
         e->factor_r = 1.0f;
+        e->g_ref = 1.0f;   /* (una sola muestra trae la vibración: se aprende quieto, despacio) */
         e->iniciado = true;
         return;
     }
@@ -205,21 +231,40 @@ void estimador_paso(estimador_t *e, const muestra_imu_t *m, float dt)
     /* R6F-05: desvío de 1 g (f filtrada: la vibración no cuenta) y giro sostenido. */
     {
         float af = dt / (KALMAN_TAU_F_S + dt);
-        e->f_lp.x += af * (m->acel_g.x - e->f_lp.x);
-        e->f_lp.y += af * (m->acel_g.y - e->f_lp.y);
-        e->f_lp.z += af * (m->acel_g.z - e->f_lp.z);
-        e->w_lp.x += af * (w->x - e->w_lp.x);
-        e->w_lp.y += af * (w->y - e->w_lp.y);
+        if (acel_ok) {
+            e->f_lp.x += af * (m->acel_g.x - e->f_lp.x);
+            e->f_lp.y += af * (m->acel_g.y - e->f_lp.y);
+            e->f_lp.z += af * (m->acel_g.z - e->f_lp.z);
+        }
+        /* (sin el sesgo estimado: una deriva térmica del giro no es "giro sostenido") */
+        e->w_lp.x += af * (w->x - e->alabeo.sesgo - e->w_lp.x);
+        e->w_lp.y += af * (w->y - e->cabeceo.sesgo - e->w_lp.y);
         e->w_lp.z += af * (w->z - e->w_lp.z);
         float wm = sqrtf(e->w_lp.x * e->w_lp.x + e->w_lp.y * e->w_lp.y + e->w_lp.z * e->w_lp.z);
         if (isfinite(wm)) e->giro_lp += (wm - e->giro_lp) * (dt / (KALMAN_TAU_GIRO_S + dt));
+        if (!e->sesgo_listo && e->giro_lp < KALMAN_GREF_GIRO_DPS) {
+            e->t_quieto_s += dt;
+            if (e->t_quieto_s >= KALMAN_SESGO_LISTO_S) e->sesgo_listo = true;
+        }
+        float rz = fabsf(e->w_lp.z);
+        if (isfinite(rz)) e->guinada_lp += (rz - e->guinada_lp) * (dt / (KALMAN_TAU_GIRO_S + dt));
     }
     kalman_ajuste_t aj = e->ajuste;
     {
         float factor = 1.0f;
+        float fm = sqrtf(e->f_lp.x * e->f_lp.x + e->f_lp.y * e->f_lp.y + e->f_lp.z * e->f_lp.z);
+        /* R7F-07: la escala real del chip (|f| quieto). Mientras no estuvo quieto KALMAN_SESGO_LISTO_S
+         * (al armar, apoyado) se aprende rápido y con ventana ancha; después solo despacio y muy cerca
+         * (una aceleración sostenida sin giro no debe pasar por "escala"). */
+        const float ventana = e->sesgo_listo ? KALMAN_GREF_VENTANA_G : KALMAN_GREF_VENTANA_INI_G;
+        const float tau_g = e->sesgo_listo ? KALMAN_TAU_GREF_S : KALMAN_TAU_GREF_INI_S;
+        if (isfinite(fm) && e->giro_lp < KALMAN_GREF_GIRO_DPS && fabsf(fm - e->g_ref) < ventana) {
+            e->g_ref += (fm - e->g_ref) * (dt / (tau_g + dt));
+            if (e->g_ref < KALMAN_GREF_MIN) e->g_ref = KALMAN_GREF_MIN;
+            if (e->g_ref > KALMAN_GREF_MAX) e->g_ref = KALMAN_GREF_MAX;
+        }
         if (aj.acel_tol_g > 0.0f) {
-            float fm = sqrtf(e->f_lp.x * e->f_lp.x + e->f_lp.y * e->f_lp.y + e->f_lp.z * e->f_lp.z);
-            float d = (fm - 1.0f) / aj.acel_tol_g;
+            float d = (fm - e->g_ref) / aj.acel_tol_g;
             if (isfinite(d)) factor += d * d;
         }
         if (aj.giro_ref_dps > 0.0f) {
@@ -244,8 +289,14 @@ void estimador_paso(estimador_t *e, const muestra_imu_t *m, float dt)
         float dfi = p + (q * sf + r * cf) * tt;
         float dth = q * cf - r * sf;
         if (!isfinite(dfi) || !isfinite(dth)) { dfi = p; dth = q; }
-        kalman_paso(&e->alabeo, &aj, dfi + e->alabeo.sesgo, alabeo_acel, confiable, dt);
-        kalman_paso(&e->cabeceo, &aj, dth + e->cabeceo.sesgo, cabeceo_acel, confiable, dt);
+        /* R7F-06: giro COORDINADO sostenido (guiñada sostenida con el dron inclinado: órbita): ahí el
+         * acelerómetro apunta al eje del cuerpo y "ve" nivelado; no se corrige (ni el ángulo ni el
+         * sesgo): manda el giro con Euler. Fuera de la órbita (ráfagas, maniobras) sigue igual. */
+        const bool orbita = e->guinada_lp > KALMAN_ORBITA_R_DPS && e->sesgo_listo &&
+                            (fabsf(e->alabeo.angulo) > KALMAN_ORBITA_INCL || fabsf(e->cabeceo.angulo) > KALMAN_ORBITA_INCL);
+        const bool corregir = confiable && !orbita;
+        kalman_paso(&e->alabeo, &aj, dfi + e->alabeo.sesgo, alabeo_acel, corregir, dt);
+        kalman_paso(&e->cabeceo, &aj, dth + e->cabeceo.sesgo, cabeceo_acel, corregir, dt);
     }
 
     /* 2) Complementario, igual que tarea_imu.c pero en FRD. La mezcla se escribe

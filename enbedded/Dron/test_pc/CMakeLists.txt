@@ -56,6 +56,13 @@ target_include_directories(test_failsafe_r6 PRIVATE ../main ../components/contro
 target_compile_options(test_failsafe_r6 PRIVATE -Wall -Wextra -Werror -Wdouble-promotion)
 target_link_libraries(test_failsafe_r6 PRIVATE m)
 
+# Auditoría R7 (R7F-01/03/04/05): baro congelado con ruido, sin flotar aprendido, freno con LiDAR,
+# falla corta del baro en el failsafe.
+add_executable(test_failsafe_r7 test_failsafe_r7.c ../main/armado.c)
+target_include_directories(test_failsafe_r7 PRIVATE ../main ../components/control/include)
+target_compile_options(test_failsafe_r7 PRIVATE -Wall -Wextra -Werror -Wdouble-promotion)
+target_link_libraries(test_failsafe_r7 PRIVATE m)
+
 # tarea_vuelo.c REAL (se incluye) con stubs de IMU/ESC/cola/sensores: auditoría R2 (R2F-02/03/06/07).
 add_executable(test_tarea_vuelo test_tarea_vuelo.c ../main/armado.c
     ../components/control/actitud.c ../components/control/banco.c ../components/control/controlador.c
@@ -73,3 +80,4 @@ add_test(NAME failsafe_r3 COMMAND test_failsafe_r3)
 add_test(NAME failsafe_r4 COMMAND test_failsafe_r4)
 add_test(NAME failsafe_r5 COMMAND test_failsafe_r5)
 add_test(NAME failsafe_r6 COMMAND test_failsafe_r6)
+add_test(NAME failsafe_r7 COMMAND test_failsafe_r7)

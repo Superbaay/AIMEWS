@@ -10,6 +10,16 @@
 #include <stdint.h>
 #include "contratos.h"
 
+/* R7F-01: vigía del barómetro "congelado con ruido" (lo usan armado.c en vuelo y tarea_vuelo.c al
+ * armar y en tierra). */
+typedef struct {
+    float t_s, vmin, vmax;      /* ventana en curso */
+    bool quieto;                /* la última ventana completa se movió menos de BARO_RANGO_MIN_M */
+} baro_vigia_t;
+void baro_vigia_iniciar(baro_vigia_t *b);
+/* Una muestra (válida o no) cada dt_s; devuelve b->quieto. Un dato inválido reinicia la ventana. */
+bool baro_vigia_paso(baro_vigia_t *b, bool valido, float altura_m, float dt_s);
+
 typedef struct {
     bool imu_lista;
     bool imu_falla;             /* la IMU dejó de responder -> ERROR */
@@ -66,6 +76,27 @@ typedef struct {
 #define FS_SUELO_ACEL_FRAC      0.60f   /* acelerador <= esto * flotar para creer que está apoyado */
 #define FS_BAJA_QUIETO_POR_S    0.10f   /* (solo sin acelerómetro) quieto: el acelerador baja así */
 #define FS_BARO_CONGELADO_S     0.6f    /* misma altura exacta este tiempo = barómetro trabado (R3F-03) */
+/* R7F-01: barómetro "fresco pero falso" (congelado con ruido mínimo): en cada ventana de
+ * BARO_VENTANA_S el rango de sus lecturas debe pasar de BARO_RANGO_MIN_M. Un MS5611/MS5607 real, con
+ * la media de ~9 lecturas, tiene ruido de cm (y en vuelo el soplo de las hélices suma más): moverse
+ * menos de 4 mm en 2 s es un sensor trabado. Con el dron armado, una ventana así lo deja como caído
+ * hasta desarmar. */
+#define BARO_VENTANA_S          2.0f
+#define BARO_RANGO_MIN_M        0.004f
+/* R7F-01: piso del integrador del lazo con baro (x el menor flotar conocido), salvo que el propio baro
+ * lo vea subir (corriente ascendente), en la sonda o con indicio de contacto. */
+#define FS_PISO_BARO_FRAC       0.5f
+/* R7F-05: una falla corta del baro en un failsafe con baro no lo pasa a la bajada fija: se mantiene
+ * el acelerador (sin subir) hasta FS_BARO_GRACIA_S; si vuelve, sigue el lazo con baro. */
+#define FS_BARO_GRACIA_S        1.5f
+/* R7F-04: sin baro, con el LiDAR viendo el suelo acercarse rápido (< FS_SB_LIDAR_M y bajando más rápido
+ * que FS_SB_LIDAR_VEL_MS), se frena con la velocidad del LiDAR hasta FS_MAX_SOBRE_FLOTAR x el flotar:
+ * solo mientras el suelo se acerca (no puede subir: al dejar de bajar el freno se apaga). */
+#define FS_SB_LIDAR_M 8.0f
+#define FS_SB_LIDAR_VEL_MS 0.60f
+#define FS_SB_LIDAR_OBJ_MS 0.30f
+#define FS_TAU_VZ_LIDAR_S       0.1f
+#define FS_SB_LIDAR_KP 3.0f    /* x la ganancia del lazo con baro (frenar en pocos metros) */
 
 /* Acelerómetro: fuerza específica vertical filtrada. En el aire mide empuje/peso (+ arrastre);
  * APOYADO mide 1 g aunque el empuje baje. Eso es la base de la "sonda de suelo" (R3F-01). */
@@ -230,6 +261,12 @@ typedef struct {
     bool baro_f_ini;
     bool baro_ok;               /* barómetro válido y no trabado */
     float baro_ultimo, baro_igual_s;
+    baro_vigia_t baro_vigia;    /* R7F-01 */
+    bool baro_falso;            /* R7F-01: se vio quieto de más armado: caído hasta desarmar */
+    float fs_sin_baro_s;        /* R7F-05: tiempo sin baro dentro de un failsafe que lo tenía */
+    bool fs_baro_visto;         /* R7F-05: este failsafe tuvo baro sano */
+    float flotar_proy, t_proy_s;/* R7F-03: acelerador del piloto proyectado (cos φ cos θ) con el baro quieto */
+    float lidar_prev, vz_lidar; /* R7F-04: velocidad del LiDAR (NaN prev = sin dato) */
     /* detección de tierra en ARMADO (R2F-06, R3F-08) */
     float tierra_s, tierra_alt_ref;
     bool tierra_caida;

@@ -763,18 +763,21 @@ static const char *rechazo_armar_tras_abortar(bool abortada_por_otro, modo_t mod
  * from. Que otro panel arme antes (el que abortó o un tercero) ya no le quita el aviso al piloto. */
 typedef struct {
     bool activo;                /* hubo un abortar ajeno en tierra y nadie confirmó */
-    char avisado[TAM_FROM];     /* último from rechazado con el aviso ("" = ninguno) */
+    bool hay_avisado;           /* R7F-09: ya se rechazó a alguien (un from "" también cuenta) */
+    char avisado[TAM_FROM];     /* último from rechazado con el aviso */
 } aviso_abortar_t;
 
 static void aviso_abortar_activar(aviso_abortar_t *av)
 {
     av->activo = true;
+    av->hay_avisado = false;
     av->avisado[0] = '\0';
 }
 
 static void aviso_abortar_borrar(aviso_abortar_t *av)
 {
     av->activo = false;
+    av->hay_avisado = false;
     av->avisado[0] = '\0';
 }
 
@@ -783,12 +786,23 @@ static const char *aviso_abortar_armar(aviso_abortar_t *av, modo_t modo, const c
 {
     const char *m = rechazo_armar_tras_abortar(av->activo, modo);
     if (m == NULL) return NULL;
-    if (av->avisado[0] != '\0' && strcmp(av->avisado, from) == 0) {
-        aviso_abortar_borrar(av);   /* el mismo panel vuelve a pedir armar: confirmó */
+    if (av->hay_avisado && strcmp(av->avisado, from) == 0) {
+        aviso_abortar_borrar(av);   /* el mismo panel vuelve a pedir armar: confirmó (también con from "") */
         return NULL;
     }
     copiar_from(av->avisado, from);
+    av->hay_avisado = true;
     return m;
+}
+
+/* R7F-09: el modo para el aviso. La telemetría puede ir atrasada respecto de un "modo vuelo" que este
+ * mismo enlace ya encoló (el núcleo 1 lo aplica en su siguiente ciclo): si cualquiera de los dos dice
+ * vuelo, cuenta como vuelo (el lado seguro: pedir la confirmación). */
+static modo_t modo_para_aviso(modo_t modo_telemetria, bool hay_modo_encolado, modo_t modo_encolado)
+{
+    if (modo_telemetria == MODO_VUELO) return MODO_VUELO;
+    if (hay_modo_encolado && modo_encolado == MODO_VUELO) return MODO_VUELO;
+    return modo_telemetria;
 }
 
 /* La de siempre, con la versión OTA ya confirmada. */
@@ -1931,6 +1945,11 @@ static bool nvs_reservar(void)
 /* R5F-06/R6F-07: la última misión la abortó en tierra un panel que no la inició (ver
  * aviso_abortar_armar). Solo la tarea del WebSocket la lee y escribe. */
 static aviso_abortar_t aviso_abortar;
+/* R7F-09: último "modo" que este enlace encoló (para no adelantarse a la telemetría). */
+#define MODO_ENCOLADO_MS 500u
+static bool modo_encolado_hay;
+static modo_t modo_encolado;
+static uint32_t modo_encolado_ms;
 
 /* armar, probar_motor y calibrar_esc: OTA, reservas de NVS, estado y dueño se miran
  * y el comando se encola BAJO candado_nvs (ver arriba y rechazo_previo en la parte 1). */
@@ -1945,7 +1964,8 @@ static void atender_comando_vigilado(json_trozo_t msg, const comando_vuelo_t *cm
     if (rechazo == NULL && cmd->tipo == CMD_ARMAR && !armado) {
         telemetria_vuelo_t t;
         vuelo_leer_telemetria(&t);
-        rechazo = aviso_abortar_armar(&aviso_abortar, t.modo, from);
+        const bool reciente = modo_encolado_hay && (uint32_t)(ahora - modo_encolado_ms) < MODO_ENCOLADO_MS;
+        rechazo = aviso_abortar_armar(&aviso_abortar, modo_para_aviso(t.modo, reciente, modo_encolado), from);
     }
     if (rechazo == NULL && cmd->tipo == CMD_ARMAR
         && dueno_pedir_armar(&dueno_palancas, armado, from, ahora) == ARMAR_OTRO_PENDIENTE) {
@@ -2174,7 +2194,11 @@ static void atender_comando(json_trozo_t msg, const char *accion)
         // El núcleo 1 decide si se acepta (condiciones de 5.8, banco + DESARMADO para
         // probar_motor/calibrar_esc...): es el único que conoce el estado en ese ms.
         // Si lo rechaza, pone el porqué en "motivo" y sale en estado_dron.
-        enviar_comando(&cmd, cmd.tipo == CMD_PARO || cmd.tipo == CMD_DESARMAR);
+        if (enviar_comando(&cmd, cmd.tipo == CMD_PARO || cmd.tipo == CMD_DESARMAR) && cmd.tipo == CMD_MODO) {
+            modo_encolado_hay = true;   /* R7F-09 */
+            modo_encolado = cmd.dato.modo;
+            modo_encolado_ms = ahora_ms();
+        }
         return;
     }
     if (strcmp(accion, "pid") == 0) {

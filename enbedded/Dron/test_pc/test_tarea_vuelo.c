@@ -215,6 +215,27 @@ int main(void)
         REVISA(v.arm.modo == MODO_BANCO && v.arm.estado == VUELO_ARMADO, "R6: en banco arma sin barometro (modo=%d estado=%d '%s')",
                v.arm.modo, v.arm.estado, v.motivo);
     }
+    /* R7F-02: armado en tierra (sin despegar), si el baro se cae se desarma. */
+    iniciar();
+    {
+        sens.baro.altura_m = 0.21f; pasos(20);
+        encolar(cmd(CMD_ARMAR)); pasos(20);
+        int armo = v.arm.estado == VUELO_ARMADO;
+        sens.baro.listo = false; pasos(30);
+        REVISA(armo && v.arm.estado == VUELO_DESARMADO && strstr(v.motivo, "sin barometro") != NULL,
+               "R7F-02: el baro se cae armado en tierra: desarma ('%s')", v.motivo);
+    }
+    /* R7F-01: baro "congelado con ruido" (+-1 mm, nunca repite exacto) 2.5 s: no arma. */
+    iniciar();
+    {
+        for (int i = 0; i < 250; i++) { sens.baro.altura_m = 0.30f + ((i & 1) ? 0.0008f : -0.0008f); pasos(10); }
+        encolar(cmd(CMD_ARMAR)); pasos(20);
+        REVISA(v.arm.estado == VUELO_DESARMADO && strstr(v.motivo, "sin barometro") != NULL,
+               "R7F-01: baro congelado con 1 mm de ruido: armar rechazado ('%s')", v.motivo);
+        for (int i = 0; i < 250; i++) { sens.baro.altura_m = 0.30f + ((i & 1) ? 0.03f : -0.03f); pasos(10); }
+        encolar(cmd(CMD_ARMAR)); pasos(20);
+        REVISA(v.arm.estado == VUELO_ARMADO, "R7F-01: con ruido normal (cm) arma ('%s')", v.motivo);
+    }
     /* R3F-12: con el barómetro tomando el cero (cero_altura, ~1.3 s) no se arma. */
     iniciar();
     sens.baro.tomando_cero = true; pasos(20);

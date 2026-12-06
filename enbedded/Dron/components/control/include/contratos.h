@@ -135,8 +135,8 @@ typedef struct {
     float q_angulo;     /* varianza del proceso del ángulo   (°^2 por paso) */
     float q_sesgo;      /* varianza del proceso del sesgo    ((°/s)^2 por paso) */
     float r_medida;     /* varianza de la medida del acelerómetro (°^2) */
-    /* R6F-05: confianza adaptativa en el acelerómetro. R efectiva = r_medida ·
-     * (1 + (desvío/acel_tol_g)² + (giro/giro_ref_dps)²), con desvío = | |f| − 1 g | (f filtrada) y
+    /* R6F-05/R7F-06/07: confianza adaptativa en el acelerómetro. R efectiva = r_medida ·
+     * (1 + (desvío/acel_tol_g)² + g²), g = giro/giro_ref_dps, con desvío = |f| − |f| quieto (f filtrada) y
      * giro = módulo del giro filtrado (≈ 1 s). En vuelo sostenido (crucero, círculo) el acelerómetro
      * mide casi solo el empuje y no la gravedad: así no arrastra la actitud. 0 = sin adaptación. */
     float acel_tol_g;
@@ -156,6 +156,22 @@ typedef struct {
 #define KALMAN_TAU_F_S          0.05f   /* paso bajo del vector f para su módulo (quita la vibración) */
 #define KALMAN_TAU_GIRO_S       1.0f    /* paso bajo del módulo del giro ("giro sostenido") */
 #define KALMAN_TAN_MAX          5.7f    /* tan(80°): tope del acoplamiento de Euler cerca de ±90° */
+/* R7F-06: giro coordinado sostenido (órbita): |r| filtrado sobre KALMAN_ORBITA_R_DPS con más de
+ * KALMAN_ORBITA_INCL de inclinación -> el acelerómetro no corrige (ni ángulo ni sesgo): manda el
+ * giro con la cinemática de Euler. (Congelar el sesgo con giro alto en general hacía perder el control
+ * con ráfagas: no se hace.) */
+#define KALMAN_ORBITA_R_DPS     5.0f
+#define KALMAN_ORBITA_INCL      5.0f
+#define KALMAN_SESGO_LISTO_S    3.0f    /* quieto este tiempo (al armar) antes de que valga lo anterior */
+/* R7F-07: |f| de referencia (escala real del chip) = media lenta de |f| quieto (giro filtrado bajo y
+ * |f| cerca de la referencia): un error de escala de ±4 % no deja la R adaptativa alta en reposo. */
+#define KALMAN_TAU_GREF_S 30.0f
+#define KALMAN_GREF_GIRO_DPS    1.0f
+#define KALMAN_GREF_VENTANA_G 0.015f
+#define KALMAN_TAU_GREF_INI_S   0.5f    /* (antes de KALMAN_SESGO_LISTO_S quieto) */
+#define KALMAN_GREF_VENTANA_INI_G 0.1f
+#define KALMAN_GREF_MIN         0.9f
+#define KALMAN_GREF_MAX         1.1f
 
 /* Constantes internas del estimador (antes solo en actitud.c). */
 #define GIRO_CORTE_HZ           100.0f  /* paso bajo del giroscopio que usa el PID */
