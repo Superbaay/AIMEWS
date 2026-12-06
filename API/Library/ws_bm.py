@@ -13,6 +13,7 @@ el panel usan "tipo" y la camara "type", por eso reject() la recibe como paramet
 import asyncio
 import json
 import math
+import threading
 import time
 from fastapi import WebSocket, WebSocketDisconnect, HTTPException, status
 from pymongo.errors import PyMongoError
@@ -63,25 +64,50 @@ def machine_token_current(token: dict) -> bool:
     PATCH /machine_rt/update_machine_password sube token_version (auditoria L1-08): los tokens emitidos
     con la clave vieja dejan de servir en /ws/machine y en la camara. Sin el campo (maquinas y tokens
     de antes) cuenta como 0. Bloquea (pymongo): se llama con asyncio.to_thread."""
+    desde = generacion_maquinas()
     guardada = db.machine_rt.user.find_one({"name": token.get("name")}, {"token_version": 1})
-    recordar_maquina(token.get("name"), guardada)
+    recordar_maquina(token.get("name"), guardada, desde)
     return guardada is not None and (token.get("tv") or 0) == (guardada.get("token_version") or 0)
 
 
 #Mongo caído (R7A-01): un dron o cámara que se reconecta (un corte de WiFi) durante la caída se acepta si lo
 #último que dijo la base de esa máquina coincide con su token, o si la base nunca se leyó para ella (la firma
 #y la fecha del JWT ya se validaron). Sin esto el PARO no llegaba al dron que se reconectó con la base caída.
-maquinas_confirmadas: dict[str, int | None] = {}
+#R8A-01: rotar la clave, renombrar o borrar la máquina por HTTP también escribe aquí lo que se guardó, así el
+#token anterior no entra si la base cae justo después. La generación evita que una lectura que empezó antes
+#de ese cambio lo pise con el dato viejo. Entrada: (token_version o None si no existe, generación).
+maquinas_confirmadas: dict[str, tuple[int | None, int]] = {}
 max_maquinas_confirmadas = 2000
+candado_maquinas = threading.Lock()
+_generacion_maquinas = 0
 
 
-def recordar_maquina(nombre, guardada: dict | None):
+def generacion_maquinas() -> int:
+    with candado_maquinas:
+        return _generacion_maquinas
+
+
+def recordar_maquina(nombre, guardada: dict | None, desde: int | None = None):
+    global _generacion_maquinas
     if not isinstance(nombre, str):
         return
-    maquinas_confirmadas.pop(nombre, None)
-    maquinas_confirmadas[nombre] = None if guardada is None else (guardada.get("token_version") or 0)
-    while len(maquinas_confirmadas) > max_maquinas_confirmadas:
-        maquinas_confirmadas.pop(next(iter(maquinas_confirmadas)))
+    version = None if guardada is None else (guardada.get("token_version") or 0)
+    with candado_maquinas:
+        previa = maquinas_confirmadas.get(nombre)
+        if desde is not None and previa is not None and previa[1] > desde:
+            return
+        _generacion_maquinas += 1
+        maquinas_confirmadas.pop(nombre, None)
+        maquinas_confirmadas[nombre] = (version, _generacion_maquinas)
+        while len(maquinas_confirmadas) > max_maquinas_confirmadas:
+            maquinas_confirmadas.pop(next(iter(maquinas_confirmadas)))
+
+
+def _version_confirmada(nombre) -> tuple[bool, int | None]:
+    """(hay dato de la base, token_version o None si la base dijo que no existe)."""
+    with candado_maquinas:
+        entrada = maquinas_confirmadas.get(nombre)
+    return (False, None) if entrada is None else (True, entrada[0])
 
 
 async def machine_exists_o_cache(name: str) -> bool:
@@ -90,7 +116,8 @@ async def machine_exists_o_cache(name: str) -> bool:
     try:
         return await asyncio.to_thread(machine_exists, name)
     except PyMongoError:
-        return maquinas_confirmadas.get(name, 0) is not None
+        conocida, version = _version_confirmada(name)
+        return not conocida or version is not None
 
 
 async def machine_token_vigente_o_cache(token: dict) -> bool:
@@ -104,9 +131,9 @@ def machine_token_sin_base(token: dict) -> bool:
     """Decisión sin Mongo para un token de máquina con firma y fecha ya validadas."""
     if token_vencido(token):
         return False
-    if token.get("name") not in maquinas_confirmadas:
+    conocida, version = _version_confirmada(token.get("name"))
+    if not conocida:
         return True
-    version = maquinas_confirmadas[token.get("name")]
     return version is not None and (token.get("tv") or 0) == version
 
 

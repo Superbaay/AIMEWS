@@ -3,6 +3,7 @@ from Library import base_model_bm, def_bm, security_bm
 from datetime import datetime, timezone
 from Library.base_model_bm import db
 from fastapi.security import OAuth2PasswordRequestForm
+from pymongo import ReturnDocument
 
 
 router = APIRouter(
@@ -73,17 +74,21 @@ def delete_machine_rt_by_number(request: Request, number: int, x_password_actual
 
 #Rotar la contraseña de una máquina sin borrarla y recrearla (por ejemplo, si se filtró la del firmware,
 #auditoría L1-08 / L3-01). Solo O5-1. El firmware tiene que recibir la clave nueva (NVS o recompilar).
-#Sube token_version para cuando las rutas de máquina la comparen (hoy los tokens de máquina viejos
-#siguen valiendo hasta que vencen, como mucho 24 h)
+#Sube token_version: los tokens de máquina anteriores dejan de valer en las rutas, en /ws/machine y en la
+#cámara (también con Mongo caído, por la caché de ws_bm, R8A-01)
 @router.patch("/update_machine_password")
 def update_machine_password(request: Request, data: base_model_bm.machine_password,
                             token: dict = Depends(security_bm.verify_role_Depends_O5)):
     confirmar_o5(request, token, data.password_actual)
-    resultado = db.machine_rt.user.update_one(
+    guardada = db.machine_rt.user.find_one_and_update(
         {"number": data.number},
         {"$set": {"password": security_bm.encode_password(data.password),
                   "date_updated": datetime.now(timezone.utc)},
-         "$inc": {"token_version": 1}})
-    if resultado.matched_count != 1:
+         "$inc": {"token_version": 1}},
+        projection={"name": 1, "token_version": 1}, return_document=ReturnDocument.AFTER)
+    if guardada is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Machine dont found")
+    #R8A-01: con la base caída justo después, el token anterior a la rotación ya no entra
+    from Library import ws_bm       # import local, como confirmar_o5
+    ws_bm.recordar_maquina(guardada.get("name"), guardada)
     return {"detail": "Machine password updated", "number": data.number}

@@ -5,9 +5,10 @@ Documents/SAMATI/credenciales_dron/credenciales.json) y llegan al dron solo por 
 
     python credenciales_dron.py importar      toma SSID/contraseñas de sdkconfig.defaults.local y deja
                                              vacías ahí las contraseñas (el .bin ya no las lleva)
-    python credenciales_dron.py rotar        contraseña nueva de la máquina: la guarda en la base
-                                             (bcrypt + token_version+1, los tokens viejos dejan de valer)
-                                             y en credenciales.json
+    python credenciales_dron.py rotar        contraseña nueva de la máquina: la guarda en credenciales.json
+                                             (pendiente), en la base (bcrypt + token_version+1, los tokens
+                                             viejos dejan de valer) y la confirma en el archivo. Base "SAMATI"
+                                             salvo --base; pide escribir el nombre de la base (o --confirmar)
     python credenciales_dron.py generar      arma cred.bin (nvs_partition_gen de ESP-IDF)
     python credenciales_dron.py grabar COMx  graba cred.bin en 0x820000 (la placa por USB)
 
@@ -47,8 +48,19 @@ def leer() -> dict:
 
 
 def guardar(datos: dict):
+    """Escritura atómica (R8A-05): un archivo temporal en la misma carpeta y os.replace. Una caída a mitad de
+    escribir ya no trunca credenciales.json (que también guarda las claves WiFi)."""
     PRIVADO.mkdir(parents=True, exist_ok=True)
-    archivo().write_text(json.dumps(datos, indent=2, ensure_ascii=False), encoding="utf-8")
+    fd, temporal = tempfile.mkstemp(prefix=".credenciales_", suffix=".tmp", dir=PRIVADO)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(datos, indent=2, ensure_ascii=False))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporal, archivo())
+    except BaseException:
+        Path(temporal).unlink(missing_ok=True)
+        raise
 
 
 def importar(_):
@@ -68,28 +80,91 @@ def importar(_):
     print(f"{LOCAL.name}: contraseñas vacías. Borra Dron/sdkconfig y recompila para que el .bin no las lleve.")
 
 
+BASE_REAL = "SAMATI"
+
+
+def url_sin_credenciales(url: str) -> str:
+    """mongodb://usuario:clave@host -> mongodb://***@host: la URL se muestra, sus credenciales no."""
+    return re.sub(r"//[^/@]*@", "//***@", url)
+
+
+def base_destino(args) -> str:
+    """La base donde se rota (R8A-05). Por defecto la real ("SAMATI"). Una base distinta solo con --base
+    explícito: SAMATI_DB_NOMBRE de una terminal de pruebas (SAMATI_sim_e2e, por ejemplo) ya no basta, porque
+    el cred.bin que sale de ahí deja al dron real sin poder entrar a la API real."""
+    explicita = getattr(args, "base", None)
+    if explicita:
+        return explicita
+    entorno = os.environ.get("SAMATI_DB_NOMBRE")
+    if entorno and entorno != BASE_REAL:
+        sys.exit(f"SAMATI_DB_NOMBRE={entorno!r} no es la base real ({BASE_REAL!r}). Para rotar en esa base "
+                 f"pásala con --base {entorno}; para la real, quita SAMATI_DB_NOMBRE de esta terminal.")
+    return BASE_REAL
+
+
+def confirmar_base(base: str, url: str, nombre: str, args):
+    print(f"Se rotará la contraseña de la máquina {nombre!r} en la base {base!r} de {url_sin_credenciales(url)}")
+    respuesta = getattr(args, "confirmar", None)
+    if respuesta is None:
+        try:
+            respuesta = input(f"Escribe el nombre de la base ({base}) para confirmar: ")
+        except EOFError:
+            respuesta = ""
+    if respuesta.strip() != base:
+        sys.exit("No se confirmó la base: no se cambió nada")
+
+
 def rotar(args):
+    """Orden seguro (R8A-05): 1) credenciales.json con la contraseña nueva marcada como PENDIENTE (escritura
+    atómica); 2) la base; 3) credenciales.json con la nueva como maq_pass. Si la base falla, el archivo queda
+    con la pendiente y el siguiente 'rotar' la reintenta (la misma contraseña), así nunca se pierde."""
     import bcrypt
     from pymongo import MongoClient
     datos = leer()
-    nombre = datos.get("maquina") or args.maquina
+    nombre = datos.get("maquina") or getattr(args, "maquina", None)
     if not nombre:
         sys.exit("Falta el nombre de la máquina (corre 'importar' o usa --maquina)")
-    nueva = secrets.token_urlsafe(24)
-    base = MongoClient(os.environ.get("SAMATI_MONGO_URL", "mongodb://127.0.0.1:27017"),
-                       serverSelectionTimeoutMS=5000)[os.environ.get("SAMATI_DB_NOMBRE", "SAMATI")]
-    hecho = base.machine_rt.user.update_one(
-        {"name": nombre}, {"$set": {"password": bcrypt.hashpw(nueva.encode(), bcrypt.gensalt()).decode()},
-                           "$inc": {"token_version": 1}})
+    base_nombre = base_destino(args)
+    url = os.environ.get("SAMATI_MONGO_URL", "mongodb://127.0.0.1:27017")
+    pendiente = datos.get("rotacion_pendiente")
+    if pendiente and (pendiente.get("maquina") != nombre or pendiente.get("base") != base_nombre):
+        sys.exit(f"Hay una rotación pendiente de {pendiente.get('maquina')!r} en la base {pendiente.get('base')!r}: "
+                 "termínala primero (rotar con esa máquina y --base)")
+    confirmar_base(base_nombre, url, nombre, args)
+    if pendiente and datos.get("maq_pass_pendiente"):
+        nueva = datos["maq_pass_pendiente"]
+        print("Se reintenta la rotación pendiente con la contraseña ya guardada en el archivo")
+    else:
+        nueva = secrets.token_urlsafe(24)
+        datos["maq_pass_pendiente"] = nueva
+        datos["rotacion_pendiente"] = {"maquina": nombre, "base": base_nombre}
+        guardar(datos)          # 1) si esto falla, la base no se toca
+    try:
+        base = MongoClient(url, serverSelectionTimeoutMS=5000)[base_nombre]
+        hecho = base.machine_rt.user.update_one(
+            {"name": nombre}, {"$set": {"password": bcrypt.hashpw(nueva.encode(), bcrypt.gensalt()).decode()},
+                               "$inc": {"token_version": 1}})
+    except Exception as error:      # noqa: BLE001 - cualquier fallo de la base deja el archivo en pendiente
+        sys.exit(f"La base falló ({type(error).__name__}): no se sabe si cambió. La contraseña nueva quedó en "
+                 f"{archivo()} como PENDIENTE; vuelve a correr 'rotar' para terminar (no grabes cred.bin antes).")
     if hecho.matched_count != 1:
-        sys.exit(f"No existe la máquina {nombre!r} en la base")
+        datos.pop("maq_pass_pendiente", None)
+        datos.pop("rotacion_pendiente", None)
+        guardar(datos)
+        sys.exit(f"No existe la máquina {nombre!r} en la base {base_nombre!r}: no se cambió nada")
     datos["maq_pass"] = nueva
-    guardar(datos)
-    print(f"Contraseña nueva de {nombre} guardada en la base y en {archivo()} (tokens viejos revocados)")
+    datos.pop("maq_pass_pendiente", None)
+    datos.pop("rotacion_pendiente", None)
+    guardar(datos)              # 3)
+    print(f"Contraseña nueva de {nombre} guardada en la base {base_nombre!r} y en {archivo()} (tokens viejos "
+          "revocados). Si la API está corriendo y Mongo cae antes de que vuelva a leer esa máquina, su caché aún "
+          "acepta el token anterior hasta que la base responda.")
 
 
 def generar(_):
     datos = leer()
+    if datos.get("rotacion_pendiente"):
+        sys.exit("Hay una rotación de la contraseña de la máquina sin terminar: corre 'rotar' otra vez antes de generar")
     faltan = [k for k in ("wifi_ssid", "wifi_pass", "maq_pass") if not datos.get(k)]
     if faltan:
         sys.exit(f"Faltan en {archivo()}: {faltan}")
@@ -123,6 +198,8 @@ def main():
     sub.add_parser("importar").set_defaults(f=importar)
     r = sub.add_parser("rotar")
     r.add_argument("--maquina")
+    r.add_argument("--base", help=f"base de Mongo (por defecto {BASE_REAL!r}; otra solo si se pasa aquí)")
+    r.add_argument("--confirmar", metavar="BASE", help="confirma sin preguntar: tiene que ser el nombre de la base")
     r.set_defaults(f=rotar)
     sub.add_parser("generar").set_defaults(f=generar)
     g = sub.add_parser("grabar")

@@ -18,8 +18,10 @@ const OTRO = jwt({ name: 'otra_persona', role: '4', type: 'user', tv: 1, exp: ah
 const origen = 'https://superbaay.dev';
 const esperar = () => new Promise((resolver) => setImmediate(resolver));
 
-// WebSocket falso con la regla de la API (drone_ws_rt.panel_auth): token aceptado -> "Password received";
-// rechazado -> {"message":"Unauthorized"} y cierre 1008
+// WebSocket falso con la regla de la API (drone_ws_rt.panel_auth): al abrir manda SIEMPRE, antes de leer el token,
+// "WebSocket connection established" y "please send a password" (R8A-04); token aceptado -> "Password received";
+// rechazado -> {"message":"Unauthorized"} y cierre 1008. Orden real: open (el panel manda el token), los 2 mensajes
+// previos y después la respuesta al token
 class WS {
   static OPEN = 1; static CLOSED = 3; static CONNECTING = 0; static CLOSING = 2;
   static creados = [];
@@ -27,11 +29,25 @@ class WS {
   constructor(url) { this.url = url; this.readyState = 0; this.oy = {}; this.enviados = []; WS.creados.push(this); }
   addEventListener(n, f) { (this.oy[n] ??= []).push(f); }
   emitir(n, e = {}) { (this.oy[n] ?? []).forEach((f) => f(e)); }
-  abrir() { this.readyState = 1; this.emitir('open'); }
+  abrir() {
+    this.readyState = 1;
+    this.abriendo = true;
+    this.emitir('open');
+    this.abriendo = false;
+    for (const texto of ['WebSocket connection established', 'please send a password']) {
+      if (this.readyState !== 1) return;
+      this.emitir('message', { data: JSON.stringify({ message: texto }) });
+    }
+    if (this.token_pendiente !== undefined) this.responder(this.token_pendiente);
+  }
   close(code = 1000) { if (this.readyState === 3) return; this.readyState = 3; this.emitir('close', { code, reason: '' }); }
   send(texto) {
     this.enviados.push(texto);
     const { token } = JSON.parse(texto);
+    if (this.abriendo) { this.token_pendiente = token; return; }
+    this.responder(token);
+  }
+  responder(token) {
     if (WS.acepta(token)) { this.emitir('message', { data: JSON.stringify({ message: 'Password received' }) }); return; }
     this.emitir('message', { data: JSON.stringify({ message: 'Unauthorized' }) });
     this.readyState = 3;

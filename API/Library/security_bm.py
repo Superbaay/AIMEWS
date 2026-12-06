@@ -406,8 +406,9 @@ def rol_efectivo(token: dict) -> str | None:
     exp = token.get("exp")
     if isinstance(exp, (int, float)) and exp <= time.time():
         return None
+    desde = generacion_roles()
     guardado = db.user.find_one({"name": token.get("name")}, {"role": 1, "token_version": 1})
-    recordar_rol(token.get("name"), guardado)
+    recordar_rol(token.get("name"), guardado, desde)
     if guardado is None:
         return None
     #Contraseña o rol cambiados después de emitir el token: ya no vale (como si no existiera)
@@ -424,28 +425,46 @@ async def rol_efectivo_async(token: dict) -> str | None:
 #deja aquí lo que dijo la base (token_version y rol) de ese nombre; si luego la base falla, rol_sin_base
 #decide con eso (o, si nunca se leyó, con el rol del JWT, cuya firma y fecha ya se validaron). Solo lo usan
 #las acciones de seguridad y las palancas del panel/visor: el resto responde "Base de datos no disponible".
-roles_confirmados: dict[str, tuple[int | None, str | None, float]] = {}
+#R8A-01: también lo escriben las rutas que revocan (cambiar rol o contraseña, borrar el usuario) con lo que
+#acaban de guardar: con la base caída justo después, el token viejo ya no entra. Cada entrada lleva una
+#generación: una lectura que empezó ANTES de una revocación no la pisa con el dato viejo al terminar.
+roles_confirmados: dict[str, tuple[int | None, str | None, float, int]] = {}
 candado_roles = threading.Lock()
 max_roles_confirmados = 5000
 rol_confirmado_vigencia_s = expire_time_hours * 3600.0
+_generacion_roles = 0
 
 
-def recordar_rol(nombre, guardado: dict | None):
+def generacion_roles() -> int:
+    """Generación actual de roles_confirmados: tómala ANTES de leer la base y pásala a recordar_rol."""
+    with candado_roles:
+        return _generacion_roles
+
+
+def recordar_rol(nombre, guardado: dict | None, desde: int | None = None):
+    """Guarda lo que dijo la base de ese nombre (None = no existe). desde: generación tomada antes de leer;
+    si otra escritura llegó después (una revocación por HTTP), esta lectura ya es vieja y no se guarda."""
+    global _generacion_roles
     if not isinstance(nombre, str):
         return
     datos = (None, None) if guardado is None else (guardado.get("token_version") or 0, guardado.get("role"))
     with candado_roles:
+        previo = roles_confirmados.get(nombre)
+        if desde is not None and previo is not None and previo[3] > desde:
+            return
+        _generacion_roles += 1
         roles_confirmados.pop(nombre, None)       # al final del orden: los más viejos salen primero
-        roles_confirmados[nombre] = (*datos, time.monotonic())
+        roles_confirmados[nombre] = (*datos, time.monotonic(), _generacion_roles)
         while len(roles_confirmados) > max_roles_confirmados:
             roles_confirmados.pop(next(iter(roles_confirmados)))
 
 
-def rol_sin_base(token: dict) -> str | None:
+def rol_sin_base(token: dict, solo_confirmado: bool = False) -> str | None:
     """Rol para una acción de seguridad cuando Mongo no responde. No toca la base.
     None si el token venció o si lo último que dijo la base es que ese usuario ya no existe o que su
     token_version cambió. Si la base nunca se leyó para ese nombre (API recién arrancada), vale el rol del
-    JWT ya validado: con la base caída no hay cómo saber más, y negar un PARO es peor."""
+    JWT ya validado: con la base caída no hay cómo saber más, y negar un PARO es peor. Con solo_confirmado
+    (las palancas, R8A-01) ese caso da None: mover el dron pide un rol que la base confirmó antes."""
     exp = token.get("exp")
     if isinstance(exp, (int, float)) and exp <= time.time():
         return None
@@ -453,8 +472,8 @@ def rol_sin_base(token: dict) -> str | None:
     with candado_roles:
         guardado = roles_confirmados.get(token.get("name"))
     if guardado is None or time.monotonic() - guardado[2] > rol_confirmado_vigencia_s:
-        return rol_token
-    version, rol_base, _ = guardado
+        return None if solo_confirmado else rol_token
+    version, rol_base = guardado[0], guardado[1]
     if version is None or (token.get("tv") or 0) != version:
         return None
     return rol_token if rank_of(rol_token) <= rank_of(rol_base) else rol_base

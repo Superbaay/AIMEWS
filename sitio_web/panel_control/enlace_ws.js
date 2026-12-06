@@ -33,6 +33,13 @@ const ruta_verificar_sesion_ws = '/ws/drones';
 // Rechazos seguidos (1008 / "Unauthorized" con la sesión válida por HTTP) antes de rendirse y pedir recargar
 const max_rechazos_seguidos = 3;
 
+// La API aceptó el token: "Password received" (drone_ws_rt.panel_auth) o cualquier mensaje con "tipo" (telemetría,
+// estado de drones, respuestas a comandos), que solo recibe un panel ya autenticado
+function es_sesion_aceptada(mensaje) {
+  if (!mensaje || typeof mensaje !== 'object') return false;
+  return mensaje.message === 'Password received' || typeof mensaje.tipo === 'string';
+}
+
 function crear_enlace_ws({ url, token, al_conectar, al_abrir, al_mensaje, al_mensaje_invalido, al_cerrar, al_rechazo, al_sin_permiso,
   al_reintento, al_sin_sesion, al_rechazo_persistente }) {
   let socket = null;
@@ -70,13 +77,17 @@ function crear_enlace_ws({ url, token, al_conectar, al_abrir, al_mensaje, al_men
     });
 
     socket_nuevo.addEventListener('message', (evento) => {
+      let mensaje = null;
       try {
-        al_mensaje(JSON.parse(evento.data));
+        mensaje = JSON.parse(evento.data);
+        al_mensaje(mensaje);
       } catch (error) {
         al_mensaje_invalido?.();
       }
-      // Un mensaje que no marcó el enlace como rechazado = la API aceptó la sesión
-      if (!sesion_rechazada) {
+      // Solo un mensaje de sesión aceptada reinicia los contadores (R8A-04). La API manda SIEMPRE, antes de leer el
+      // token, "WebSocket connection established" y "please send a password": antes cualquier mensaje los reiniciaba
+      // y un token que solo el /ws rechaza reconectaba cada 1 s para siempre sin llegar a max_rechazos_seguidos
+      if (!sesion_rechazada && es_sesion_aceptada(mensaje)) {
         intentos_reconexion = 0;
         rechazos_seguidos = 0;
       }

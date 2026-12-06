@@ -503,6 +503,9 @@ class panel_conn(ws_bm.single_writer):
         self.control_tokens = float(max_control_hz)
         self.control_time = time.monotonic()
         self.role_checked = time.monotonic()    # última vez que se leyó el rol en la base
+        #False hasta que la base confirme el rol en panel_control: mientras tanto (Mongo caído) las palancas se
+        #deciden en cada paquete con la caché de roles, sin el rol del JWT de respaldo (R8A-01)
+        self.rol_en_base = False
 
     def allow_control(self) -> bool:
         now = time.monotonic()
@@ -906,12 +909,21 @@ async def panel_control(panel: panel_conn, user: dict, info: dict):
         return
     if time.monotonic() - panel.role_checked >= role_check_s:
         panel.role_checked = time.monotonic()
-        #Con Mongo caído las palancas siguen (R7A-01): sirven para llevar el dron a un lugar seguro
-        role, _ = await security_bm.rol_tolerante_async(user, permitir_sin_base=True)
+        #Con Mongo caído las palancas siguen (R7A-01): sirven para llevar el dron a un lugar seguro. Pero solo
+        #con un rol que la base confirmó antes para ESE token_version (R8A-01): un JWT que la base nunca
+        #confirmó o que se revocó por HTTP sirve para el PARO, no para mover el dron
+        role, panel.rol_en_base = await security_bm.rol_tolerante_async(user, permitir_sin_base=True)
+        if not panel.rol_en_base:
+            role = security_bm.rol_sin_base(user, solo_confirmado=True)
         if role not in panel_roles:
             panel.push_event({"tipo": "control", "action": info.get("action"),
                               "api_response": {"message": "Role insuficiente"}})
             return
+    elif not panel.rol_en_base and security_bm.rol_sin_base(user, solo_confirmado=True) not in panel_roles:
+        #Solo memoria (sin Mongo): se revisa en cada paquete hasta que la base vuelva a confirmar el rol
+        panel.push_event({"tipo": "control", "action": info.get("action"),
+                          "api_response": {"message": "Role insuficiente"}})
+        return
     action = info.get("action")
     machine = info.get("machine")
     try:

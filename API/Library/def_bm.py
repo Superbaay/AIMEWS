@@ -78,6 +78,8 @@ def new_machine_rt(machine_data: base_model_bm.machine_new):
         #Dos altas con el mismo nombre al mismo tiempo: el índice único deja pasar solo una
         raise HTTPException(status.HTTP_409_CONFLICT,detail="Machine already exists") from None
     del new_machine["_id"]
+    from Library import ws_bm
+    ws_bm.recordar_maquina(new_machine["name"], new_machine)    # borra un "no existe" anterior de ese nombre
     machine_bm = base_model_bm.machine_not_password(**new_machine)
     return machine_bm
 
@@ -126,6 +128,12 @@ def update_machine_rt(machine_data: base_model_bm.machine_update):
         db.machine_rt.user.update_one({"number" : machine_data.number}, actualizacion)
     except DuplicateKeyError:
         raise HTTPException(status.HTTP_409_CONFLICT,detail="Machine already exists") from None
+    #R8A-01: la caché de "Mongo caído" sabe que el nombre viejo ya no existe y la versión del nuevo
+    if machine_data.name != machine.get("name"):
+        from Library import ws_bm
+        ws_bm.recordar_maquina(machine.get("name"), None)
+        ws_bm.recordar_maquina(machine_data.name, db.machine_rt.user.find_one(
+            {"number": machine_data.number}, {"token_version": 1}))
     machine.update(changes)
     machine.pop("_id", None)
     machine.pop("password", None)
@@ -137,6 +145,8 @@ def delete_machine_rt(number:int):
     if machine is None :
         raise HTTPException(status.HTTP_404_NOT_FOUND,detail="Machine dont found")
     db.machine_rt.user.delete_one({"number" : number})
+    from Library import ws_bm
+    ws_bm.recordar_maquina(machine.get("name"), None)       # R8A-01: sin base, su token tampoco entra
     #Ya no se renumeran las demás: el número de una máquina es fijo para siempre, así ninguna
     #referencia guardada (telemetría, misiones, bitácora) termina apuntando a otra máquina
     list_all_machines = search_all_machine_rt_not()

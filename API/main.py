@@ -166,16 +166,43 @@ class poner_cabeceras_seguridad:
         await self.app(scope, receive, enviar)
 
 
-#Cuerpos antes de autenticar (R7A-03)
-#-------------------------------------
+#Cuerpos antes de autenticar (R7A-03, R8A-02, R8A-03)
+#---------------------------------------------------
 #FastAPI lee y parsea el JSON ANTES de correr los Depends que piden el token: sin cuenta, cualquiera mandaba
 #cuerpos de hasta 100 MB por el túnel (unas 6 veces su tamaño en memoria antes del 401). Este middleware ASGI
 #corre antes de FastAPI: con cuerpo, exige un JWT con firma y fecha válidas (salvo el login y X-OTA-Key, que
-#se revisan en su ruta) y acota los cuerpos que no son multipart a max_cuerpo_bytes (413). Los multipart
-#(evidencia, firmware OTA) conservan sus límites propios, que ya cortan en stream (L3-07).
+#se revisan en su ruta) y acota TODO cuerpo, sea cual sea su Content-Type:
+#  - el login (/token, /machine_rt/token_machine), sin token: max_login_bytes (R8A-03). Antes un multipart
+#    de 100 MB se volcaba entero a disco antes del 401.
+#  - las subidas multipart que leen el archivo a mano DESPUÉS de autenticar (firmware OTA y evidencia de la
+#    bitácora, rutas_multipart): su tope propio, por Content-Length y contando en stream lo que se lee.
+#  - el resto (también multipart, R8A-02): max_cuerpo_bytes, leído aquí antes de entregarlo a FastAPI.
 max_cuerpo_bytes = 1_000_000
+max_login_bytes = 16_384
 rutas_sin_token = frozenset({"/token", "/machine_rt/token_machine"})
 metodos_con_cuerpo = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _tope_ota() -> int:
+    from Routers_BM import ota_rt
+    return ota_rt.max_size + ota_rt.margen_multipart
+
+
+def _tope_evidencia() -> int:
+    from Routers_BM import engineer_log_rt
+    return engineer_log_rt.max_size + engineer_log_rt.margen_multipart
+
+
+#Ruta exacta -> tope (función: lo lee al momento, así un cambio del tope de la ruta también vale aquí)
+rutas_multipart = {"/ota/upload": _tope_ota, "/engineer_log/evidence": _tope_evidencia}
+
+
+class cuerpo_demasiado_grande(HTTPException):
+    """La lanza el receive que cuenta bytes: FastAPI deja pasar las HTTPException al leer el cuerpo
+    (las demás las convierte en 400), así que termina en un 413 normal."""
+
+    def __init__(self):
+        super().__init__(status.HTTP_413_CONTENT_TOO_LARGE, detail="Body too large")
 
 
 class limitar_cuerpo:
@@ -203,6 +230,15 @@ class limitar_cuerpo:
             return False
         return True
 
+    def tope(self, ruta: str, tipo: bytes) -> tuple[int, bool]:
+        """(bytes máximos, en_stream). en_stream: la ruta lee el cuerpo a mano tras autenticar y se le pasa
+        tal cual, contando; si no, se lee aquí completo (como mucho el tope)."""
+        if ruta in rutas_sin_token:
+            return max_login_bytes, False
+        if tipo == b"multipart/form-data" and ruta in rutas_multipart:
+            return rutas_multipart[ruta](), True
+        return self.max_bytes, False
+
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope.get("method") not in metodos_con_cuerpo:
             return await self.app(scope, receive, send)
@@ -211,20 +247,35 @@ class limitar_cuerpo:
         en_trozos = b"chunked" in cabeceras.get(b"transfer-encoding", b"").lower()
         if not en_trozos and largo in (b"", b"0"):
             return await self.app(scope, receive, send)
-        if not self.autorizado(scope.get("path", ""), cabeceras):
+        ruta = scope.get("path", "")
+        if not self.autorizado(ruta, cabeceras):
             return await self.responder(scope, receive, send, status.HTTP_401_UNAUTHORIZED, "Not authenticated",
                                         {"WWW-Authenticate": "Bearer"})
         tipo = cabeceras.get(b"content-type", b"").split(b";")[0].strip().lower()
-        if tipo == b"multipart/form-data":
-            return await self.app(scope, receive, send)
+        maximo, en_stream = self.tope(ruta, tipo)
         if largo:
             try:
                 declarado = int(largo)
             except ValueError:
                 return await self.responder(scope, receive, send, status.HTTP_400_BAD_REQUEST, "Bad Content-Length")
-            if declarado > self.max_bytes:
+            if declarado > maximo:
                 return await self.responder(scope, receive, send, status.HTTP_413_CONTENT_TOO_LARGE, "Body too large")
-        #Se lee aquí (como mucho max_bytes) y se le entrega a FastAPI de una vez: también corta un
+        if en_stream:
+            #La ruta autentica antes de leer (leer_formulario): aquí solo se cuenta, sin guardar nada. Un
+            #Content-Length falso o un envío en trozos sin largo se corta al pasar el tope
+            leidos = 0
+
+            async def contar():
+                nonlocal leidos
+                mensaje = await receive()
+                if mensaje["type"] == "http.request":
+                    leidos += len(mensaje.get("body", b""))
+                    if leidos > maximo:
+                        raise cuerpo_demasiado_grande()
+                return mensaje
+
+            return await self.app(scope, contar, send)
+        #Se lee aquí (como mucho el tope) y se le entrega a FastAPI de una vez: también corta un
         #Content-Length falso o un envío en trozos sin largo
         cuerpo = bytearray()
         while True:
@@ -232,7 +283,7 @@ class limitar_cuerpo:
             if mensaje["type"] == "http.disconnect":
                 return None
             cuerpo += mensaje.get("body", b"")
-            if len(cuerpo) > self.max_bytes:
+            if len(cuerpo) > maximo:
                 return await self.responder(scope, receive, send, status.HTTP_413_CONTENT_TOO_LARGE, "Body too large")
             if not mensaje.get("more_body", False):
                 break
@@ -311,6 +362,8 @@ def new_user(request: Request, user:base_model_bm.user_new,
     except DuplicateKeyError:
         #Dos altas con el mismo nombre a la vez: el índice único de user.name deja pasar solo una
         raise HTTPException(status.HTTP_409_CONFLICT,detail="User exist") from None
+    #Un "no existe" anterior de ese nombre en la caché de "Mongo caído" queda reemplazado (R8A-01)
+    security_bm.recordar_rol(user_dict["name"], user_dict)
     #Se responde sin la contraseña para no devolver el hash
     return base_model_bm.user_not_password(**user_dict)
 

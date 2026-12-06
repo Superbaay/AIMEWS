@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from pymongo import ReturnDocument
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import ValidationError
 from Library import base_model_bm, def_bm, security_bm
@@ -50,12 +51,17 @@ def confirmar_password_actual(request:Request, token:dict, password_actual:str |
             raise HTTPException(status.HTTP_403_FORBIDDEN, detail="La contraseña actual no es correcta") from None
         raise
 
-#Sube la versión de credenciales: los tokens emitidos antes dejan de servir (security_bm.rol_efectivo)
+#Sube la versión de credenciales: los tokens emitidos antes dejan de servir (security_bm.rol_efectivo).
+#Lo guardado queda también en la caché de "Mongo caído" (R8A-01): si la base cae justo después, el token
+#viejo no recupera el panel, las palancas ni el video con lo que la caché decía antes de la revocación
 def invalidar_tokens(nombre:str, cambios:dict | None = None):
     actualizacion = {"$inc": {"token_version": 1}}
     if cambios:
         actualizacion["$set"] = cambios
-    db.user.update_one({"name": nombre}, actualizacion)
+    guardado = db.user.find_one_and_update({"name": nombre}, actualizacion,
+                                           projection={"role": 1, "token_version": 1},
+                                           return_document=ReturnDocument.AFTER)
+    security_bm.recordar_rol(nombre, guardado)
 
 #response_model: FastAPI filtra la respuesta con ese modelo, así nunca sale un password aunque
 #alguien devuelva el documento completo por error
@@ -128,6 +134,7 @@ def borrar_usuario(request:Request, nombre:str, password_actual:str | None, toke
     #Borrar cualquier cuenta pide la contraseña de quien borra (R3A-04): un token robado no basta
     confirmar_password_actual(request, token, password_actual)
     db.user.delete_one({"name" : nombre})
+    security_bm.recordar_rol(nombre, None)      # R8A-01: sin base, sus tokens tampoco entran
     return {"detail" : "User deleted"}
 
 #DELETE con cuerpo JSON: lo usa el panel. Algunos clientes y proxies descartan el cuerpo de un DELETE,
