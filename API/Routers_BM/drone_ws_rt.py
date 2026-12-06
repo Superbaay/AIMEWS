@@ -222,6 +222,9 @@ telemetry_reserved = frozenset({"machine_name", "date", "fuente"})    # las pone
 
 def is_number(value) -> bool:
     """int o float finito; bool no cuenta (en Python True es un int). json.loads acepta NaN."""
+    #Entero acotado (R10A-08): math.isfinite de un entero de 400 dígitos lanza OverflowError y cerraba el /ws
+    if isinstance(value, int) and not isinstance(value, bool):
+        return abs(value) < 2**63
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 

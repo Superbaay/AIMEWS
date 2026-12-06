@@ -24,6 +24,8 @@ def test_salud_con_mongo(cliente):
 
 def test_salud_sin_mongo(cliente, monkeypatch):
     monkeypatch.setattr(db_bm, "db", base_caida())
+    import main
+    monkeypatch.setitem(main._salud_cache, "t", 0.0)     # el resultado se guarda 2 s (R10A-01)
     r = cliente.get("/salud")
     assert r.status_code == 503
     assert r.json() == {"api": "ok", "mongo": "caido"}

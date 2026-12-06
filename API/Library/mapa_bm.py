@@ -63,7 +63,9 @@ def a_geojson(latitude: float, longitude: float) -> list[float]:
 
 def es_numero(valor) -> bool:
     #bool es subclase de int en Python: True no es una coordenada
-    return isinstance(valor, (int, float)) and not isinstance(valor, bool) and math.isfinite(valor)
+    if isinstance(valor, int) and not isinstance(valor, bool):
+        return abs(valor) < 2**63      # R10A-08: un entero gigante hacía OverflowError en math.isfinite
+    return isinstance(valor, float) and math.isfinite(valor)
 
 
 def coordenada_valida(latitude, longitude) -> bool:

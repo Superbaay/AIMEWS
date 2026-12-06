@@ -114,9 +114,19 @@ async def mongo_no_disponible(conexion: Request | WebSocket, error: ConnectionFa
 
 
 #Sin token: el lanzador, el túnel o el dron pueden saber si la API y Mongo están vivos
+_salud_cache = {"t": 0.0, "mongo": False}
+_salud_lock = asyncio.Lock()
+
+
 @app.get("/salud")
 async def salud():
-    mongo = await asyncio.to_thread(db_bm.mongo_responde)
+    #Una sola consulta a la vez y el resultado vale 2 s (auditoría R10A-01): sin esto, con Mongo caído, muchas
+    #peticiones anónimas ocupaban todos los hilos (cada una espera el timeout de Mongo) y retrasaban el PARO
+    async with _salud_lock:
+        if time.monotonic() - _salud_cache["t"] > 2.0:
+            _salud_cache["mongo"] = await asyncio.to_thread(db_bm.mongo_responde)
+            _salud_cache["t"] = time.monotonic()
+        mongo = _salud_cache["mongo"]
     return JSONResponse(status_code=200 if mongo else 503,
                         content={"api": "ok", "mongo": "ok" if mongo else "caido"})
 app.include_router(user)
