@@ -465,7 +465,9 @@ class servicio_tunel(servicio_proceso):
             linea = psutil.Process(pid).cmdline()
         except psutil.Error:
             return f"no se pudo revisar el proceso del puerto {self.sitio.puerto} (PID {pid})"
-        if self.sitio.marcas and tiene_marcas(linea, self.sitio.marcas):
+        #R11A-02: un argumento cuyo NOMBRE de archivo es exactamente servidor_sitio.py (no una subcadena: una
+        #carpeta "servidor_sitio.py.d" de http.server pasaba) y sin exigir "5500" (es el puerto por defecto)
+        if any(Path(arg).name == "servidor_sitio.py" for arg in linea) and not any(a == "http.server" for a in linea):
             return None
         return f"en el puerto {self.sitio.puerto} no corre servidor_sitio.py (PID {pid})"
 
@@ -781,7 +783,18 @@ class lanzador(tk.Tk):
         """L8-01: si en el 8001 aparece una API con otra base (la de prueba del simulador), el túnel
         propio se detiene: si no, api.superbaay.dev mandaría el tráfico público a esa API."""
         api, tunel = self.por_clave["api"], self.por_clave["tunel"]
-        if api.api_segura() or tunel.ocupado or tunel.proceso_propio() is None:
+        if tunel.ocupado or tunel.proceso_propio() is None:
+            return
+        #R11A-02: la vigilancia de cada segundo también revisa el :5500, no solo al abrir el túnel
+        motivo_sitio = tunel.sitio_ajeno() if hasattr(tunel, "sitio_ajeno") else None
+        if api.api_segura() and not motivo_sitio:
+            return
+        if motivo_sitio:
+            try:
+                tunel.detener()
+            except Exception as error:
+                registrar_error(type(error), error, error.__traceback__)
+            self.cola.put(("_error", f"Se detuvo el túnel: {motivo_sitio}."))
             return
         try:
             tunel.detener()

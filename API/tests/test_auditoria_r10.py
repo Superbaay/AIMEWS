@@ -94,7 +94,8 @@ def test_r10a_09_deploy_con_version_rara_del_dron_no_da_500(cliente, token_maqui
                          json={"password_actual": "clave-panel-123", "number": numero, "machine": nombre_maquina})
         estado = cliente.get("/ota/status", params={"machine": nombre_maquina},
                              headers={"Authorization": f"Bearer {token_usuario()}"})
-    assert r.status_code == 200, r.text
+    #R11A-01: "1.2.3.4.5.6.7" ya se compara (antes se ignoraba) y es mayor que 1.0.0: downgrade -> 409, nunca 500
+    assert r.status_code == (409 if version == "1.2.3.4.5.6.7" else 200), r.text
     corta = version if isinstance(version, str) and len(version) <= 32 else None
     assert estado.status_code == 200 and estado.json()["version"] == corta
 
@@ -104,7 +105,9 @@ def test_r10a_09_version_tupla_acotada():
     assert ota_rt.version_tupla("v1.2") == (1, 2)
     assert ota_rt.version_tupla("SIM-0.3") is None
     assert ota_rt.version_tupla("9" * 4400) is None
-    assert ota_rt.version_tupla("1234567.0") is None
+    assert ota_rt.version_tupla("1234567.0") == (1234567, 0)          # R11A-01: hasta 12 cifras por parte
+    assert ota_rt.version_tupla("1.2.3.4.5") == (1, 2, 3, 4, 5)
+    assert ota_rt.es_downgrade("0.1.0", "1.2.3.4.5") and ota_rt.es_downgrade("20261205", "20261206")
     assert ota_rt.es_downgrade("1.0.0", "2.0.0") and not ota_rt.es_downgrade("1.0.0", "9" * 4400)
 
 

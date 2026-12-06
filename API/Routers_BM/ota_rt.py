@@ -129,11 +129,12 @@ async def confirmar_si_es_usuario(request: Request, token: dict, password_actual
 def version_tupla(texto) -> tuple[int, ...] | None:
     """"1.2.3", "v0.3", "0.3.0-dirty" -> (1, 2, 3), (0, 3), (0, 3, 0). None si no empieza con números
     (por ejemplo "SIM-0.3" del simulador): entonces no se puede comparar.
-    R10A-09: hasta 4 partes de hasta 6 cifras y texto de hasta 32 caracteres; una "version" de 4400 cifras del
-    dron hacía que int() lanzara ValueError (500 en POST /ota/deploy)."""
+    R10A-09: texto de hasta 32 caracteres (acota int(): una "version" de 4400 cifras del dron daba 500 en POST
+    /ota/deploy). R11A-01: hasta 8 partes de hasta 12 cifras ("1.2.3.4.5", "20261206"); antes, con más de 4 partes
+    o 6 cifras daba None y el anti-downgrade se apagaba sin avisar."""
     if not isinstance(texto, str) or len(texto) > 32:
         return None
-    encontrado = re.match(r"\s*[vV]?(\d{1,6}(?:\.\d{1,6}){0,3})(?![\d.]*\d)", texto)
+    encontrado = re.match(r"\s*[vV]?(\d{1,12}(?:\.\d{1,12}){0,7})(?![\d.]*\d)", texto)
     if not encontrado:
         return None
     return tuple(int(parte) for parte in encontrado.group(1).split("."))
