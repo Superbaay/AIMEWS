@@ -3,14 +3,15 @@ Consulta de misiones, lecturas por waypoint y alertas (fase 3 del plan de mejora
 
 Las misiones NO se crean por HTTP: nacen cuando el panel manda iniciar_mision por el WebSocket
 y el dron la recibe, y se llenan con los eventos que manda el dron (ver Library/misiones_bm.py).
-Este router solo las consulta y deja marcar una alerta como atendida o descartada.
+Este router solo las consulta y deja marcar una alerta como atendida o descartada (o reabrirla).
 
     GET   /missions                      lista (filtros: machine, estado, tipo)       rol 3+
     GET   /missions/{number}             misión con sus lecturas                      rol 3+
     GET   /missions/{number}/comparacion lecturas de una misión inundada junto a las
                                          de su misión en seco de referencia, por waypoint
     GET   /alerts                        lista (filtros: estado, machine)             rol 3+
-    PATCH /alerts/{number}               {"estado": "atendida" | "descartada"}        rol 4+
+    PATCH /alerts/{number}               {"estado": "atendida" | "descartada" | "pendiente"} rol 4+
+                                         ("pendiente" la reabre y borra atendida_por/fecha_atencion)
     GET   /alerts/{number}/foto          JPEG de la ESP32-CAM al llegar la alerta     rol 3+
     POST  /alerts/{number}/notificar     reenvía el aviso a Protección Civil          rol 4+
     GET   /notificaciones/estado         canales de aviso configurados (sin secretos) O5-1

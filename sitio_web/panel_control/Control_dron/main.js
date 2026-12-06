@@ -52,6 +52,11 @@ const nombres_ejes_pid = {
   alabeo: 'Alabeo', cabeceo: 'Cabeceo', guinada: 'Guiñada', altitud: 'Altitud',
   nivel_alabeo: 'Nivel alabeo', nivel_cabeceo: 'Nivel cabeceo',
 };
+// Lista blanca de ejes (R9A-09, la misma que pid_axes de la API): cualquier otra clave del dron se ignora
+const ejes_pid_validos = new Set(Object.keys(nombres_ejes_pid));
+function eje_pid_conocido(eje) {
+  return typeof eje === 'string' && ejes_pid_validos.has(eje);
+}
 // Topes que acepta el firmware v1m (contratos.h: PID_KP_MAX, PID_KI_MAX, PID_KD_MAX, PID_NIVEL_KP_MAX). Si una
 // ganancia se pasa, el dron rechaza el comando completo; el panel limita antes para que eso no pase.
 // Los ejes "nivel_*" son el lazo de ángulo: solo usan kp (ki y kd deben ser 0)
@@ -1602,9 +1607,11 @@ function iniciar_control() {
   // limitadas a los topes del eje: un borrador viejo de localStorage con kp = 50 no debe llegar a "Enviar PID"
   function copiar_pid(origen, destino) {
     ejes_pid.forEach((eje) => {
-      destino[eje] ??= { kp: 0, ki: 0, kd: 0 };
+      if (!eje_pid_conocido(eje)) return;
+      if (!Object.hasOwn(destino, eje)) destino[eje] = { kp: 0, ki: 0, kd: 0 };
+      const fuente = origen && typeof origen === 'object' && Object.hasOwn(origen, eje) ? origen[eje] : null;
       ganancias_pid.forEach((ganancia) => {
-        const valor = origen?.[eje]?.[ganancia];
+        const valor = fuente && typeof fuente === 'object' && Object.hasOwn(fuente, ganancia) ? fuente[ganancia] : undefined;
         if (es_numero(valor)) destino[eje][ganancia] = redondear_pid(limitar(valor, 0, limite_pid(eje, ganancia)));
       });
     });
@@ -1664,10 +1671,10 @@ function iniciar_control() {
 
   // Los ejes que manda el dron pasan a ser los del panel
   function cambiar_ejes_pid(ejes) {
-    ejes_pid = ejes;
+    ejes_pid = ejes.filter(eje_pid_conocido);
     ejes_pid_del_dron = true;
-    ejes.forEach((eje) => {
-      valores_pid[eje] ??= structuredClone(valores_pid_dron_base[eje] ?? { kp: 0, ki: 0, kd: 0 });
+    ejes_pid.forEach((eje) => {
+      if (!Object.hasOwn(valores_pid, eje)) valores_pid[eje] = structuredClone(valores_pid_dron_base[eje] ?? { kp: 0, ki: 0, kd: 0 });
     });
     if (!ejes.includes(eje_pid_actual)) eje_pid_actual = ejes[0];
     construir_pestanas_pid();
@@ -1780,7 +1787,10 @@ function iniciar_control() {
   // Con error se conservan los cambios del panel para corregirlos; sin error, los valores del dron pasan al panel.
   function recibir_pid(mensaje) {
     const pid = mensaje.pid;
-    const ejes_dron = Object.keys(pid).filter((eje) => ganancias_pid.every((ganancia) => es_numero(pid[eje]?.[ganancia])));
+    // Solo ejes de la lista blanca (R9A-09): una clave "__proto__" del JSON del dron es propia del objeto, y usarla
+    // como nombre de propiedad (valores_pid[eje]) llegaba a Object.prototype y a "Enviar PID"
+    const ejes_dron = Object.keys(pid).filter((eje) => eje_pid_conocido(eje) && pid[eje] && typeof pid[eje] === 'object'
+      && ganancias_pid.every((ganancia) => Object.hasOwn(pid[eje], ganancia) && es_numero(pid[eje][ganancia])));
     const distintos = ejes_dron.length !== ejes_pid.length || ejes_dron.some((eje) => !ejes_pid.includes(eje));
     if (ejes_dron.length && distintos) cambiar_ejes_pid(ejes_dron);
     const aplicados = structuredClone(valores_pid);

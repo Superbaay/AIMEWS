@@ -14,7 +14,7 @@ const rango_para_ver = 3;
 const rango_para_atender = 4;
 const rango_para_rutas = 4;                 // POST y DELETE /mission_plans
 const intervalo_actualizacion_ms = 10000;   // la meta del Anexo es alerta en < 10 s (también refresca el mapa)
-const tiempo_confirmar_ms = 4000;           // el segundo clic de "Borrar" o "Descartar" caduca solo
+const tiempo_confirmar_ms = 4000;           // el segundo clic de "Borrar", "Atendida" o "Descartar" caduca solo
 const centro_mapa = { latitude: 21.1619, longitude: -86.8515 };   // Cancún (contrato §3)
 const clave_pestana = 'samati_misiones_pestana';
 
@@ -42,6 +42,7 @@ function iniciar_misiones() {
   const detalle_nota = por_id('detalle_nota');
   const dialogo_foto = por_id('dialogo_foto');
   const imagen_alerta = por_id('imagen_alerta');
+  const titulo_foto = por_id('titulo_foto');
   const tarjeta_mapa_alertas = por_id('tarjeta_mapa_alertas');
   const contenedor_mapa = por_id('mapa_alertas');
   const resumen_mapa = por_id('resumen_mapa');
@@ -162,14 +163,15 @@ function iniciar_misiones() {
 
   // fetch propio para las rutas: pedir_api no devuelve el cuerpo de los errores y aquí hace falta el detail del 422
   async function pedir_con_detalle(ruta, opciones = {}) {
+    const token = token_para_pedir();      // el de esta página, no el de otra pestaña (R9A-07)
     let respuesta;
     try {
-      respuesta = await fetch(api_url + ruta, { ...opciones, headers: { Authorization: 'Bearer ' + leer_token(), ...opciones.headers } });
+      respuesta = await fetch(api_url + ruta, { ...opciones, headers: { Authorization: 'Bearer ' + token, ...opciones.headers } });
     } catch (error) {
       throw Object.assign(new Error('No se pudo conectar con el servidor.'), { estado: 0 });
     }
     if (respuesta.status === 401) {
-      salir_del_panel();
+      sesion_rechazada(token);
       throw Object.assign(new Error('sesion_invalida'), { estado: 401 });
     }
     if (respuesta.status === 204) return null;
@@ -215,7 +217,7 @@ function iniciar_misiones() {
   // ===== Pedidos en vuelo =====
   // Cada recurso numera sus pedidos y solo pinta la respuesta del último: con la API lenta (más de 10 s) o dos clics
   // seguidos en "Ver en mapa", una respuesta tardía ya no pisa a la nueva
-  const pedidos = { alertas: 0, misiones: 0, zonas: 0, rutas: 0, ruta_mapa: 0, detalle: 0 };
+  const pedidos = { alertas: 0, misiones: 0, zonas: 0, rutas: 0, ruta_mapa: 0, detalle: 0, foto: 0 };
   function nuevo_pedido(recurso) {
     pedidos[recurso] += 1;
     return pedidos[recurso];
@@ -273,24 +275,46 @@ function iniciar_misiones() {
       }
       if (alerta.foto) acciones.append(crear_boton('Ver foto', 'boton_acceso', () => ver_foto(alerta.number)));
       if (puede_atender && alerta.estado === 'pendiente') {
-        for (const [estado, texto] of [['atendida', 'Atendida'], ['descartada', 'Descartar']]) {
-          const boton = crear_boton(texto, 'boton_acceso');
-          boton.addEventListener('click', () => cambiar_alerta(alerta.number, estado, boton));
-          acciones.append(boton);
-        }
+        acciones.append(...botones_cerrar_alerta(alerta.number));
+      } else if (puede_atender && (alerta.estado === 'atendida' || alerta.estado === 'descartada')) {
+        acciones.append(boton_reabrir(alerta.number));
       }
       if (acciones.childElementCount) tarjeta.append(acciones);
       lista_alertas.append(tarjeta);
     }
   }
 
+  // "Atendida" y "Descartar" piden un segundo clic (R9A-02): la lista se rehace cada 10 s y los botones cambian de
+  // lugar ("Ver en mapa" aparece o no), así que un clic suelto podía sacar del mapa un punto de inundación real
+  const textos_cerrar_alerta = [
+    ['atendida', 'Atendida', '¿Atendida? Pulsa otra vez'],
+    ['descartada', 'Descartar', '¿Descartar? Pulsa otra vez'],
+  ];
+  function botones_cerrar_alerta(numero) {
+    return textos_cerrar_alerta.map(([estado, texto, confirmar]) => {
+      const boton = crear_boton(texto, 'boton_acceso');
+      con_confirmacion(boton, confirmar, () => cambiar_alerta(numero, estado, boton));
+      return boton;
+    });
+  }
+
+  // Una alerta atendida o descartada (por error, o porque el agua volvió) se reabre desde el panel: vuelve a
+  // "pendiente", al mapa y al contador. Es la dirección segura, así que basta un clic
+  function boton_reabrir(numero, al_terminar = null) {
+    const boton = crear_boton('Reabrir', 'boton_acceso');
+    boton.title = 'Volver a marcar la alerta #' + numero + ' como pendiente';
+    boton.addEventListener('click', () => cambiar_alerta(numero, 'pendiente', boton, al_terminar));
+    return boton;
+  }
+
   // Lista y mapa usan esta misma acción. Al cambiar el estado se vuelven a pedir las alertas y las
-  // zonas: la alerta atendida o descartada sale del mapa sin recargar la página
-  async function cambiar_alerta(numero, estado, boton) {
+  // zonas: la alerta atendida o descartada sale del mapa (y la reabierta vuelve) sin recargar la página
+  async function cambiar_alerta(numero, estado, boton, al_terminar = null) {
     boton.disabled = true;
     try {
       await enviar_json('/alerts/' + numero, 'PATCH', { estado });
-      if (alerta_en_detalle?.alerta === numero) mostrar_alerta_cerrada(numero, estado);
+      if (estado !== 'pendiente' && alerta_en_detalle?.alerta === numero) mostrar_alerta_cerrada(numero, estado);
+      if (al_terminar) al_terminar();
       await Promise.all([cargar_zonas(), cargar_alertas()]);
     } catch (error) {
       boton.disabled = false;
@@ -304,24 +328,32 @@ function iniciar_misiones() {
 
   // La foto pide token: se baja con fetch y se muestra como blob (un <img src> no manda Authorization)
   async function bajar_foto(numero) {
-    const respuesta = await fetch(api_url + '/alerts/' + numero + '/foto', { headers: { Authorization: 'Bearer ' + leer_token() } });
+    const token = token_para_pedir();      // el de esta página, no el de otra pestaña (R9A-07)
+    const respuesta = await fetch(api_url + '/alerts/' + numero + '/foto', { headers: { Authorization: 'Bearer ' + token } });
     // Igual que el resto de peticiones: un 401 es sesión terminada
     if (respuesta.status === 401) {
-      salir_del_panel();
+      sesion_rechazada(token);
       throw new Error('sesion_invalida');
     }
     if (!respuesta.ok) throw new Error('No se pudo cargar la foto (' + respuesta.status + ').');
     return URL.createObjectURL(await respuesta.blob());
   }
 
+  // Solo se muestra la foto del ÚLTIMO "Ver foto" (R9A-08): si la de la #5 llega después que la de la #6, se descarta.
+  // El diálogo dice de qué alerta es la foto
   async function ver_foto(numero) {
+    const pedido = nuevo_pedido('foto');
     try {
       const url_foto = await bajar_foto(numero);
+      if (!pedido_vigente('foto', pedido)) { URL.revokeObjectURL(url_foto); return; }
       if (imagen_alerta.src) URL.revokeObjectURL(imagen_alerta.src);
       imagen_alerta.src = url_foto;
-      dialogo_foto.showModal();
+      imagen_alerta.alt = 'Foto de la ESP32-CAM al registrarse la alerta #' + numero;
+      imagen_alerta.dataset.alerta = String(numero);
+      if (titulo_foto) titulo_foto.textContent = 'Alerta #' + numero;
+      if (!dialogo_foto.open) dialogo_foto.showModal();
     } catch (error) {
-      if (error.message === 'sesion_invalida') return;
+      if (error.message === 'sesion_invalida' || !pedido_vigente('foto', pedido)) return;
       estado_alertas.hidden = false;
       estado_alertas.textContent = error.message;
     }
@@ -461,6 +493,14 @@ function iniciar_misiones() {
     mostrar_nota_detalle(estado
       ? 'Alerta #' + numero + ' marcada como ' + estado + '. Ya no aparece en el mapa.'
       : 'La alerta #' + numero + ' ya no está pendiente.');
+    // Deshacer al momento (R9A-02): la alerta recién cerrada se reabre desde el mismo detalle
+    if (estado && puede_atender) {
+      const reabrir = boton_reabrir(numero, () => {
+        reabrir.remove();
+        mostrar_nota_detalle('Alerta #' + numero + ' reabierta: vuelve a estar pendiente y en el mapa.');
+      });
+      detalle_zona.append(reabrir);
+    }
     detalle_zona.append(crear_boton('Cerrar', 'boton_texto', cerrar_zona));
   }
 
@@ -503,11 +543,7 @@ function iniciar_misiones() {
 
     if (puede_atender) {
       const acciones = crear('div', 'tarjeta_mision_acciones');
-      for (const [estado, texto] of [['atendida', 'Atendida'], ['descartada', 'Descartar']]) {
-        const boton = crear_boton(texto, 'boton_acceso');
-        boton.addEventListener('click', () => cambiar_alerta(numero, estado, boton));
-        acciones.append(boton);
-      }
+      acciones.append(...botones_cerrar_alerta(numero));
       elementos.push(acciones);
     }
     detalle_zona.replaceChildren(...elementos);
@@ -977,7 +1013,8 @@ function iniciar_misiones() {
   // ===== Eventos =====
   filtro_alertas.addEventListener('change', cargar_alertas);
   por_id('boton_cerrar_detalle').addEventListener('click', cerrar_detalle_mision);
-  por_id('boton_cerrar_foto').addEventListener('click', () => dialogo_foto.close());
+  // Cerrar el diálogo descarta también una foto que siga en camino: no se vuelve a abrir sola
+  por_id('boton_cerrar_foto').addEventListener('click', () => { nuevo_pedido('foto'); dialogo_foto.close(); });
   boton_quitar_ruta.addEventListener('click', quitar_ruta);
 
   if (puede_editar_rutas) {

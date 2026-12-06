@@ -53,7 +53,9 @@ async def vigilar_maquina(token: dict, al_revocar) -> None:
         try:
             vigente = await asyncio.to_thread(machine_token_vigente, token)
         except PyMongoError:
-            continue        # Mongo caído: no se corta a nadie por eso
+            #Mongo caído: no se corta a nadie por la caída, pero sí si la caché ya sabe que la clave se rotó, que la
+            #máquina se borró o renombró, o que el token venció (R9A-03)
+            vigente = machine_token_sin_base(token)
         if not vigente:
             await al_revocar()
             return

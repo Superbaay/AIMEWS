@@ -286,13 +286,14 @@ async def viewer_role_ok(viewer: viewer_conn, permitir_sin_base: bool = False) -
 
 async def viewer_role_watch(websocket: WebSocket, viewer: viewer_conn):
     """Vuelve a leer el rol cada role_check_s; si ya no alcanza, avisa y cierra el visor.
-    Mongo caído no cierra el visor (R7A-01): se reintenta en la siguiente vuelta."""
+    Mongo caído no cierra el visor por la caída (R7A-01), pero sí si la caché ya sabe que ese token se revocó
+    (rol bajado, contraseña cambiada o usuario borrado por HTTP justo antes, R9A-03): security_bm.rol_sin_base."""
     while True:
         await asyncio.sleep(role_check_s)
         try:
             ok = await viewer_role_ok(viewer)
         except PyMongoError:
-            continue
+            ok = security_bm.rol_sin_base(viewer.token) in viewer_roles
         if not ok:
             await reject(websocket, "Role insuficiente")
             return

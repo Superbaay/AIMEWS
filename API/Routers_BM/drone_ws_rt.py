@@ -19,6 +19,7 @@ Protocolo del dron
         {"tipo": "telemetria", "datos": {<forma de sensor_data>}, ...}   N veces/s
         {"tipo": "autoprueba", "resultado": {<forma de auto_test_machine>}}
         {"tipo": "pid", "pid": {"alabeo": {"kp", "ki", "kd"}, ...}}   tras "pid" o "pid_leer"
+           (ejes de pid_axes y ganancias finitas, como el comando del panel; si no, se descarta: R9A-09)
         {"tipo": "mision", "evento": ..., ...}                  eventos de la misión
         {"tipo": "ota", "estado": "descargando|instalado|error|confirmado", "porcentaje"?, ...}
            avance de una actualización (la manda POST /ota/deploy, ver ota_rt.py)
@@ -165,16 +166,24 @@ drone_actions = {
 declarable_actions = frozenset(drone_actions | {"ota"})
 #Lo único que entiende el firmware real (enlace_api.c): se asume si el dron no declara "acciones"
 firmware_actions = frozenset({"iniciar_autoprueba", "cero_altura"})
-#Acciones de seguridad (R7A-01): con Mongo caído siguen llegando al dron con el rol confirmado antes (o el
-#del JWT ya validado, ver security_bm.rol_sin_base). Las demás responden "Base de datos no disponible"
+#Acciones de seguridad (R7A-01): con Mongo caído siguen llegando al dron con el rol que la base confirmó antes
+#(security_bm.rol_sin_base). Las demás responden "Base de datos no disponible"
 safety_actions = frozenset({"paro_emergencia", "desarmar", "aterrizar", "regresar_casa", "abortar_mision",
                             "mantener_posicion"})
+#R9A-04: de ellas, solo estas tres (detienen el dron, no lo llevan a otro lado) valen también con el rol del JWT
+#que la base nunca confirmó (API arrancada durante la caída o entrada vencida). regresar_casa, mantener_posicion y
+#abortar_mision mueven el dron o cambian su misión: piden un rol confirmado por la base, igual que las palancas
+unconfirmed_safety_actions = frozenset({"paro_emergencia", "desarmar", "aterrizar"})
 db_down_message = "Base de datos no disponible"
 #Acciones inofensivas que sin "machine" pueden ir a todos los drones; el resto exige destino
 broadcast_actions = frozenset({"iniciar_autoprueba", "cero_altura"})
 max_control_hz = 20                         # paquetes de palancas por segundo y panel (el panel manda 10)
 control_axes = ("potencia", "guinada", "cabeceo", "alabeo")
 pid_gains = ("kp", "ki", "kd")
+#Ejes de PID que existen (R9A-09): los del dron grande y el simulador (alabeo, cabeceo, guinada, altitud) y los del
+#lazo de ángulo del v1m (nivel_*, enbedded/Dron/PROTOCOLO.md). Lista blanca: una clave como "__proto__" o
+#"constructor" en un "pid" del dron ya no llega a los paneles (contaminaba Object.prototype del navegador)
+pid_axes = frozenset({"alabeo", "cabeceo", "guinada", "altitud", "nivel_alabeo", "nivel_cabeceo"})
 max_pid_axes = 8
 max_name_len = 32                           # modo y nombres de eje del PID
 mision_types = {"seco", "inundado"}
@@ -217,12 +226,13 @@ def is_number(value) -> bool:
 
 
 def check_pid(pid) -> dict:
-    """{eje: {kp, ki, kd}} con números. Devuelve una copia limpia o lanza ValueError."""
+    """{eje: {kp, ki, kd}} con números finitos y ejes de pid_axes. Devuelve una copia limpia o lanza ValueError.
+    La usan el comando "pid" del panel y el mensaje "pid" del dron (R9A-09)."""
     if not isinstance(pid, dict) or not pid or len(pid) > max_pid_axes:
         raise ValueError("pid must be an object {axis: {kp, ki, kd}}")
     clean = {}
     for axis, gains in pid.items():
-        if not isinstance(axis, str) or not 0 < len(axis) <= max_name_len:
+        if not isinstance(axis, str) or not 0 < len(axis) <= max_name_len or axis not in pid_axes:
             raise ValueError("invalid pid axis")
         if not isinstance(gains, dict) or set(gains) != set(pid_gains) \
                 or not all(is_number(gains[g]) for g in pid_gains):
@@ -653,6 +663,14 @@ class connection_manager:
                                             message.get("mission_number"), (drone.state or {}).get("arranque"))
             else:
                 drone.dropped += 1      # la alerta igual llega a los paneles; solo no se guarda otra foto
+        if message["tipo"] == "pid":
+            #R9A-09: el "pid" del dron se revisa como el del panel (ejes de la lista blanca, ganancias finitas). Uno
+            #inválido no se reenvía: un dron con la credencial filtrada no mete claves arbitrarias en los paneles
+            try:
+                message["pid"] = check_pid(message.get("pid"))
+            except ValueError:
+                drone.dropped += 1
+                return
         if message["tipo"] == "ota":
             drone.last_ota = message
         if message["tipo"] == "estado_dron":
@@ -974,9 +992,13 @@ async def panel_command(user: dict, info: dict, action) -> str:
     if action not in drone_actions:
         return "Unknown action"
     try:
-        role, _ = await security_bm.rol_tolerante_async(user, permitir_sin_base=action in safety_actions)
+        role, confirmed = await security_bm.rol_tolerante_async(user, permitir_sin_base=action in safety_actions)
     except PyMongoError:
         return db_down_message
+    if not confirmed and action not in unconfirmed_safety_actions:
+        #Sin base (R9A-04): regresar_casa, mantener_posicion y abortar_mision solo con un rol que la base confirmó
+        #para ese token_version; el JWT nunca confirmado solo sirve para PARO, desarmar y aterrizar
+        role = security_bm.rol_sin_base(user, solo_confirmado=True)
     if role not in panel_roles:
         return "Role insuficiente"
     machine = info.get("machine")
@@ -1084,13 +1106,17 @@ async def panel_watchdog(websocket: WebSocket, panel: panel_conn, user: dict):
     """Cada panel_watch_s vuelve a leer el rol en la base, aunque el panel solo mire (sin mandar nada).
     Token revocado (token_version cambiada) o usuario borrado -> {"message": "Unauthorized"} y cierre
     1008 "Unauthorized"; rol que ya no alcanza -> {"message": "Role insuficiente"} y cierre 1008
-    "Role insuficiente". Así deja de recibir la telemetría que ya no le toca ver."""
+    "Role insuficiente". Así deja de recibir la telemetría que ya no le toca ver. Con Mongo caído decide con
+    la caché de security_bm (rol_sin_base, R9A-03)."""
     while True:
         await asyncio.sleep(panel_watch_s)
         try:
             role = await security_bm.rol_efectivo_async(user)
         except PyMongoError:
-            continue        # Mongo caído: no se expulsa a nadie por eso; se reintenta en la siguiente vuelta
+            #Mongo caído: no se expulsa a nadie por la caída, pero sí si lo último que supo la API es que ese token
+            #se revocó (rol bajado, contraseña cambiada o usuario borrado por HTTP, R9A-03). Un JWT que la base
+            #nunca leyó sigue con su rol: con la base caída no hay cómo saber más y el PARO debe poder llegar
+            role = security_bm.rol_sin_base(user)
         if role in panel_roles:
             continue
         reason = "Unauthorized" if role is None else "Role insuficiente"

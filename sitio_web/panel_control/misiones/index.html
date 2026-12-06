@@ -223,7 +223,8 @@
     </main>
   </div>
 
-  <dialog id="dialogo_foto" class="dialogo_foto">
+  <dialog id="dialogo_foto" class="dialogo_foto" aria-labelledby="titulo_foto">
+    <p id="titulo_foto" class="etiqueta_mono"></p>
     <img id="imagen_alerta" alt="Foto de la ESP32-CAM al registrarse la alerta">
     <button type="button" class="boton_acceso" id="boton_cerrar_foto">Cerrar</button>
   </dialog>
@@ -232,9 +233,9 @@
   <script src="../../vendor/pmtiles@4.5.0/pmtiles.js"></script>
   <script src="../../vendor/protomaps-basemaps@5.7.2/basemaps.js"></script>
   <script src="../../main.js?v=9"></script>
-  <script src="../sesion_panel.js?v=12"></script>
+  <script src="../sesion_panel.js?v=13"></script>
   <script src="../mapa_samati.js?v=3"></script>
   <script src="../plan_mision.js?v=5"></script>
-  <script src="main.js?v=6"></script>
+  <script src="main.js?v=7"></script>
 </body>
 </html>

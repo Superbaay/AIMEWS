@@ -272,8 +272,9 @@ function iniciar_bitacora() {
 
   // GET /engineer_log/files exige token y un <img src> no puede enviarlo: se descarga con fetch y se muestra como blob
   async function descargar_evidencia(url) {
-    const respuesta = await fetch(url, { headers: { Authorization: `Bearer ${leer_token()}` } });
-    if (respuesta.status === 401) salir_del_panel();
+    const token = token_para_pedir();      // el de esta página, no el de otra pestaña (R9A-07)
+    const respuesta = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    if (respuesta.status === 401) sesion_rechazada(token);
     if (!respuesta.ok) throw new Error(`no se pudo cargar (${respuesta.status})`);
     const url_blob = URL.createObjectURL(await respuesta.blob());
     urls_evidencia.push(url_blob);

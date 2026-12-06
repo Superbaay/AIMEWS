@@ -128,17 +128,18 @@ function iniciar_mapa_vivo(contexto) {
 
   // fetch propio: pedir_api no devuelve el cuerpo de los errores y aquí hace falta el detail del 422
   async function pedir_mision(ruta, opciones = {}) {
+    const token = token_para_pedir();      // el de esta página, no el de otra pestaña (R9A-07)
     let respuesta;
     try {
       respuesta = await fetch(api_url + ruta, {
         ...opciones,
-        headers: { Authorization: 'Bearer ' + leer_token(), ...opciones.headers },
+        headers: { Authorization: 'Bearer ' + token, ...opciones.headers },
       });
     } catch (error) {
       throw Object.assign(new Error('No se pudo conectar con el servidor.'), { estado: 0 });
     }
     if (respuesta.status === 401) {
-      salir_del_panel();
+      sesion_rechazada(token);
       throw Object.assign(new Error('sesion_invalida'), { estado: 401 });
     }
     if (respuesta.status === 204) return null;

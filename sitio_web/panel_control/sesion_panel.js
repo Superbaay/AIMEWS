@@ -233,20 +233,47 @@ function mostrar_datos_sesion(sesion) {
 }
 
 // ===== Peticiones a la API =====
+// Token para una petición HTTP de esta página (R9A-07): el mismo que usan los sockets (token_de_la_pagina), nunca el
+// que otra persona guardó desde otra pestaña. Antes pedir_api mandaba leer_token() y la bitácora, un plan o una alerta
+// quedaban a nombre de quien inició sesión en otra pestaña mientras esta seguía mostrando a la primera. Si la sesión
+// cambió de persona o rol, no se pide nada: token_de_la_pagina ya mostró el aviso de recargar
+function token_para_pedir() {
+  const token = token_de_la_pagina();
+  if (!token) {
+    const error = new Error('La sesión cambió en otra pestaña. Recarga esta página para seguir.');
+    error.estado = 0;
+    error.sesion_cambiada = true;
+    throw error;
+  }
+  return token;
+}
+
+// Un 401 de la API con el token de esta página: la sesión terminó. Solo se borra el token guardado si sigue siendo
+// ese (igual que vencer_sesion_pagina): si otra pestaña ya guardó el de otra persona, no se le cierra la sesión
+function sesion_rechazada(token_usado) {
+  const guardado = leer_token();
+  if (guardado && guardado !== token_usado) {
+    window.location.replace(ruta_inicio_sesion);
+    return;
+  }
+  salir_del_panel();
+}
+
 // Lanza Error con un mensaje listo para mostrar; error.estado guarda el código HTTP.
 // Un 401 significa token inválido o expirado: cierra la sesión.
 async function pedir_api(ruta, opciones = {}) {
+  const token = token_para_pedir();
   let respuesta;
   try {
     respuesta = await fetch(`${api_url}${ruta}`, {
       ...opciones,
-      headers: { Authorization: `Bearer ${leer_token()}`, ...opciones.headers },
+      headers: { Authorization: `Bearer ${token}`, ...opciones.headers },
     });
   } catch (error) {
     throw new Error('No se pudo conectar con el servidor.');
   }
   if (respuesta.status === 401) {
-    salir_del_panel();
+    sesion_rechazada(token);
     throw new Error('sesion_invalida');
   }
   if (!respuesta.ok) {
