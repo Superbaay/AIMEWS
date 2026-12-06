@@ -45,10 +45,21 @@ def search_machine_rt_by_number(number:int):
     return _buscar_uno(db.machine_rt.user, {"number" : number}, base_model_bm.machine_not_password,
                        error_404="Machine dont found")
 
+def nombre_de_maquina(nombre: str) -> bool:
+    return db.machine_rt.user.find_one({"name": nombre}, {"_id": 1}) is not None
+
+
+def nombre_de_usuario(nombre: str) -> bool:
+    return db.user.find_one({"name": nombre}, {"_id": 1}) is not None
+
+
 def new_machine_rt(machine_data: base_model_bm.machine_new):
     machine = db.machine_rt.user.find_one({"name" : machine_data.name})
     if machine is not None :
         raise HTTPException(status.HTTP_409_CONFLICT,detail="Machine already exists")
+    #Usuarios y máquinas no comparten nombre (R7A-17)
+    if nombre_de_usuario(machine_data.name):
+        raise HTTPException(status.HTTP_409_CONFLICT,detail="Name in use by a user")
     #Número que nunca se reutiliza (ver db_bm.siguiente_numero)
     number = siguiente_numero("machine_rt", db.machine_rt.user)
     new_machine = machine_data.model_dump()
@@ -103,6 +114,8 @@ def update_machine_rt(machine_data: base_model_bm.machine_update):
     same_name = db.machine_rt.user.find_one({"name" : machine_data.name})
     if same_name is not None and same_name["number"] != machine_data.number :
         raise HTTPException(status.HTTP_409_CONFLICT,detail="Machine already exists")
+    if machine_data.name != machine.get("name") and nombre_de_usuario(machine_data.name):
+        raise HTTPException(status.HTTP_409_CONFLICT,detail="Name in use by a user")
     changes = machine_data.model_dump(exclude={"number"})
     changes["date_updated"] = datetime.now(timezone.utc)
     actualizacion = {"$set": changes}

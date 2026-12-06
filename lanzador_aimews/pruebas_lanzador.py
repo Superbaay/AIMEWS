@@ -206,6 +206,77 @@ def hilos_registran_errores():
     assert "ZeroDivisionError" in texto and "hilo_que_falla" in texto
 
 
+def _api_de_prueba(puerto):
+    oyente = (f"import socket, time; s = socket.socket(); s.bind(('127.0.0.1', {puerto})); s.listen(); "
+              f"time.sleep(20)  # {MARCA} r7")
+    return L.servicio_api("api", "API", "x", [sys.executable, "-c", oyente], cwd=str(temporal), puerto=puerto,
+                          marcas=(MARCA,))
+
+
+def _esperar_escucha(puerto):
+    for _ in range(50):
+        if L.pids_escuchando().get(puerto):
+            return L.pids_escuchando()[puerto]
+        time.sleep(0.1)
+    raise AssertionError("no escuchó")
+
+
+@prueba
+def r7a20_no_hereda_samati_de_pruebas():
+    """R7A-20: con SAMATI_DB_NOMBRE=SAMATI_sim_e2e heredada, la API 'real' ya no la recibe."""
+    claves = {"SAMATI_DB_NOMBRE": "SAMATI_sim_e2e", "SAMATI_SECRET_KEY_FILE": r"C:\x\clave_de_prueba.txt",
+              "SAMATI_MONGO_URL": "mongodb://otra:1", "SAMATI_SMTP_HOST": "smtp.ejemplo"}
+    antes = {k: os.environ.get(k) for k in claves}
+    os.environ.update(claves)
+    puerto = puerto_libre()
+    api = _api_de_prueba(puerto)
+    try:
+        limpio = L.entorno_limpio()
+        assert "SAMATI_DB_NOMBRE" not in limpio and "SAMATI_MONGO_URL" not in limpio
+        assert "SAMATI_SECRET_KEY_FILE" not in limpio and limpio["SAMATI_SMTP_HOST"] == "smtp.ejemplo"
+        api.iniciar()
+        hijo = psutil.Process(_esperar_escucha(puerto))
+        api.calcular_estado(L.pids_escuchando(), [])
+        assert hijo.environ().get("SAMATI_DB_NOMBRE") is None
+        assert hijo.environ().get("SAMATI_SECRET_KEY_FILE") is None
+        assert api.api_segura()
+    finally:
+        api.detener()
+        limpiar_marca()
+        for k, v in antes.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+@prueba
+def r7a20_api_propia_con_otra_base_bloquea_el_tunel():
+    """Defensa extra: si la API lanzada por aquí usa otra base (por lo que sea), el túnel no se abre."""
+    original = L.entorno_limpio
+    L.entorno_limpio = lambda base=None: {**os.environ, "SAMATI_DB_NOMBRE": "SAMATI_sim_e2e"}
+    puerto = puerto_libre()
+    api = _api_de_prueba(puerto)
+    tunel = L.servicio_tunel("tunel", "Túnel", "x", [sys.executable, "-c", f"import time; time.sleep(20)  # {MARCA} t"],
+                             cwd=str(temporal), marca=MARCA + " t", api=api)
+    try:
+        api.iniciar()
+        _esperar_escucha(puerto)
+        L.entorno_limpio = original
+        api.calcular_estado(L.pids_escuchando(), [])
+        assert not api.api_segura()
+        try:
+            tunel.iniciar()
+            raise AssertionError("el túnel se inició")
+        except RuntimeError as error:
+            assert "SAMATI_sim_e2e" in str(error)
+    finally:
+        L.entorno_limpio = original
+        tunel.detener()
+        api.detener()
+        limpiar_marca()
+
+
 fallas = [r for r in resultados if r[1] != "ok"]
 for nombre, estado in resultados:
     print(f"ok     {nombre}" if estado == "ok" else f"{nombre}: {estado}")

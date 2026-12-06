@@ -10,6 +10,7 @@ import ipaddress
 from pathlib import Path
 from jose import jwt, JWTError
 import bcrypt
+from pymongo.errors import PyMongoError
 from fastapi import status,HTTPException,Depends,Request
 from datetime import datetime,timedelta,timezone
 from fastapi.security import OAuth2PasswordBearer
@@ -177,9 +178,27 @@ class limitador_login:
             del self.registro[clave]
         sobran = len(self.registro) - int(self.max_entradas * 0.9)
         if sobran > 0:
-            viejas = sorted((e[2], c) for c, e in self.registro.items() if e[3] == 0 and c[1] is not None)
-            for _, clave in viejas[:sobran]:
+            #R7A-07: primero las que no tienen bloqueo activo (de nombre y de IP, por antigüedad). Antes se
+            #ordenaba sin mirar bloqueado_hasta y sin las de IP: quien llenaba el registro con fallos desde
+            #muchas IP borraba el bloqueo activo (ip_atacante, víctima), y con más de max_entradas IP
+            #distintas cada limpieza borraba todas las de nombre. Una entrada bloqueada solo sale si aun
+            #quitando todas las demás el registro sigue sobre el tope (las que vencen antes, primero)
+            libres, bloqueadas = [], []
+            for clave, e in self.registro.items():
+                if e[3] != 0:
+                    continue        # intento en curso: lo cierra fallo()/exito()
+                if e[1] > ahora:
+                    bloqueadas.append((e[1], clave))
+                else:
+                    libres.append((e[2], clave))
+            libres.sort(key=lambda par: par[0])
+            for _, clave in libres[:sobran]:
                 del self.registro[clave]
+            sobran -= min(sobran, len(libres))
+            if sobran > 0:
+                bloqueadas.sort(key=lambda par: par[0])
+                for _, clave in bloqueadas[:sobran]:
+                    del self.registro[clave]
 
     def segundos_bloqueado(self, ip: str, nombre: str) -> float:
         ahora = time.monotonic()
@@ -388,6 +407,7 @@ def rol_efectivo(token: dict) -> str | None:
     if isinstance(exp, (int, float)) and exp <= time.time():
         return None
     guardado = db.user.find_one({"name": token.get("name")}, {"role": 1, "token_version": 1})
+    recordar_rol(token.get("name"), guardado)
     if guardado is None:
         return None
     #Contraseña o rol cambiados después de emitir el token: ya no vale (como si no existiera)
@@ -398,6 +418,57 @@ def rol_efectivo(token: dict) -> str | None:
 
 async def rol_efectivo_async(token: dict) -> str | None:
     return await asyncio.to_thread(rol_efectivo, token)
+
+
+#Mongo caído (R7A-01): el PARO del panel no puede depender de la base. Cada lectura buena de rol_efectivo
+#deja aquí lo que dijo la base (token_version y rol) de ese nombre; si luego la base falla, rol_sin_base
+#decide con eso (o, si nunca se leyó, con el rol del JWT, cuya firma y fecha ya se validaron). Solo lo usan
+#las acciones de seguridad y las palancas del panel/visor: el resto responde "Base de datos no disponible".
+roles_confirmados: dict[str, tuple[int | None, str | None, float]] = {}
+candado_roles = threading.Lock()
+max_roles_confirmados = 5000
+rol_confirmado_vigencia_s = expire_time_hours * 3600.0
+
+
+def recordar_rol(nombre, guardado: dict | None):
+    if not isinstance(nombre, str):
+        return
+    datos = (None, None) if guardado is None else (guardado.get("token_version") or 0, guardado.get("role"))
+    with candado_roles:
+        roles_confirmados.pop(nombre, None)       # al final del orden: los más viejos salen primero
+        roles_confirmados[nombre] = (*datos, time.monotonic())
+        while len(roles_confirmados) > max_roles_confirmados:
+            roles_confirmados.pop(next(iter(roles_confirmados)))
+
+
+def rol_sin_base(token: dict) -> str | None:
+    """Rol para una acción de seguridad cuando Mongo no responde. No toca la base.
+    None si el token venció o si lo último que dijo la base es que ese usuario ya no existe o que su
+    token_version cambió. Si la base nunca se leyó para ese nombre (API recién arrancada), vale el rol del
+    JWT ya validado: con la base caída no hay cómo saber más, y negar un PARO es peor."""
+    exp = token.get("exp")
+    if isinstance(exp, (int, float)) and exp <= time.time():
+        return None
+    rol_token = token.get("role")
+    with candado_roles:
+        guardado = roles_confirmados.get(token.get("name"))
+    if guardado is None or time.monotonic() - guardado[2] > rol_confirmado_vigencia_s:
+        return rol_token
+    version, rol_base, _ = guardado
+    if version is None or (token.get("tv") or 0) != version:
+        return None
+    return rol_token if rank_of(rol_token) <= rank_of(rol_base) else rol_base
+
+
+async def rol_tolerante_async(token: dict, permitir_sin_base: bool) -> tuple[str | None, bool]:
+    """(rol, confirmado_en_base). Con la base caída: si permitir_sin_base, (rol_sin_base, False); si no,
+    vuelve a lanzar el PyMongoError."""
+    try:
+        return await rol_efectivo_async(token), True
+    except PyMongoError:
+        if not permitir_sin_base:
+            raise
+        return rol_sin_base(token), False
 
 #Fabrica de dependencias por rol minimo: deja pasar al rol pedido y a todos los superiores.
 #Va encima de verify_user_Depends, asi los tokens de maquina siguen bloqueados.

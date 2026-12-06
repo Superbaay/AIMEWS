@@ -74,6 +74,8 @@ function iniciar_misiones() {
   const boton_guardar_ruta = por_id('boton_guardar_ruta');
   const motivo_guardar = por_id('motivo_guardar');
   const resultado_editor = por_id('resultado_editor');
+  const aviso_punto_control = por_id('aviso_punto_control');
+  if (aviso_punto_control) aviso_punto_control.textContent = texto_aviso_punto_control;   // plan_mision.js (R7A-18)
 
   mostrar_datos_sesion(sesion);
   const rango = rango_roles[sesion.rol] ?? 0;
@@ -213,7 +215,7 @@ function iniciar_misiones() {
   // ===== Pedidos en vuelo =====
   // Cada recurso numera sus pedidos y solo pinta la respuesta del último: con la API lenta (más de 10 s) o dos clics
   // seguidos en "Ver en mapa", una respuesta tardía ya no pisa a la nueva
-  const pedidos = { alertas: 0, misiones: 0, zonas: 0, rutas: 0, ruta_mapa: 0 };
+  const pedidos = { alertas: 0, misiones: 0, zonas: 0, rutas: 0, ruta_mapa: 0, detalle: 0 };
   function nuevo_pedido(recurso) {
     pedidos[recurso] += 1;
     return pedidos[recurso];
@@ -615,7 +617,10 @@ function iniciar_misiones() {
   }
 
   // Lecturas de una misión: reemplaza la lista dentro de la sección Misiones ("Volver a misiones" la devuelve)
+  // Cada clic en "Ver lecturas" es un pedido 'detalle': si llega tarde la respuesta de una misión anterior (API lenta),
+  // se descarta en vez de pintar sus profundidades bajo el título de la misión nueva (R7A-14)
   async function ver_mision(mision) {
+    const pedido = nuevo_pedido('detalle');
     vista_lista_misiones.hidden = true;
     detalle_mision.hidden = false;
     detalle_titulo.textContent = 'Misión #' + mision.number + ' · ' + (mision.tipo ?? '');
@@ -627,6 +632,7 @@ function iniciar_misiones() {
       // Una misión inundada se muestra junto a su misión en seco de referencia
       if (mision.tipo === 'inundado') {
         const comparacion = await pedir_api('/missions/' + mision.number + '/comparacion');
+        if (!pedido_vigente('detalle', pedido)) return;
         mostrar_ruta_mision(mision.number);
         detalle_meta.textContent = comparacion.referencia
           ? 'Comparada con la misión en seco #' + comparacion.referencia + '. La profundidad es la que calculó el dron con las correcciones del barómetro.'
@@ -640,6 +646,7 @@ function iniciar_misiones() {
         detalle_nota.textContent = comparacion.filas.length ? '' : 'La misión todavía no tiene lecturas.';
       } else {
         const detalle = await pedir_api('/missions/' + mision.number);
+        if (!pedido_vigente('detalle', pedido)) return;
         mostrar_ruta_mision(mision.number, { detalle });
         detalle_meta.textContent = detalle.machine + ' · creada por ' + detalle.creada_por + ' · ' + formatear_fecha(detalle.inicio);
         pintar_tabla(['Wp', 'Válida', 'Dist. LiDAR', 'Altura dron', 'Nivel sup.', 'Lecturas'],
@@ -651,11 +658,12 @@ function iniciar_misiones() {
       }
       llevar_a_la_vista(detalle_mision);
     } catch (error) {
-      if (error.message !== 'sesion_invalida') detalle_nota.textContent = error.message;
+      if (pedido_vigente('detalle', pedido) && error.message !== 'sesion_invalida') detalle_nota.textContent = error.message;
     }
   }
 
   function cerrar_detalle_mision() {
+    nuevo_pedido('detalle');            // "Volver a misiones": una respuesta que llegue después ya no abre nada
     detalle_mision.hidden = true;
     vista_lista_misiones.hidden = false;
   }
@@ -858,6 +866,7 @@ function iniciar_misiones() {
       }
       const distancia = editor.home && coordenada_valida(punto) ? Math.round(distancia_m(editor.home, punto)) + ' m' : '—';
       for (const valor of [indice + 1, coordenada(punto.latitude), coordenada(punto.longitude)]) fila.append(crear('td', null, String(valor)));
+      marcar_punto_control(fila, indice);
       const celda_altitud = crear('td');
       const campo = crear('input', 'campo_entrada campo_numero campo_altitud_waypoint');
       campo.type = 'number';

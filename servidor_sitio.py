@@ -12,12 +12,25 @@ Endurecido tras la auditoría R1 (lote L3):
       copias de respaldo, alias de Windows como "index.html::$DATA" o "INDEX.HTML.").
     - La redirección a https solo usa hosts de la lista blanca (antes copiaba la cabecera Host).
     - Cabeceras nosniff, X-Frame-Options y Referrer-Policy en todo lo que sirve.
+
+Auditoría R7 (R7A-02, R7A-11, R7A-12):
+    - Nunca se abren nombres de dispositivo de Windows (CON, PRN, AUX, NUL, COM0-9, LPT0-9, CONIN$,
+      CONOUT$, CLOCK$, con o sin extensión, en cualquier carpeta): antes GET /COM8 abría el puerto serie de
+      la placa, sin login y desde Internet. Tampoco nombres cortos 8.3 (con "~").
+    - Lista BLANCA de extensiones (extensiones_sitio y, solo bajo vendor/ y mapas/, extensiones_terceros)
+      en vez de solo la lista negra, que se saltaba con el nombre corto (GUIDE_~1.EXC) o en español
+      (credenciales_dron.json).
+    - Antes de abrir: la ruta real (os.path.realpath) está dentro de la carpeta, es un archivo regular y su
+      nombre real coincide con el pedido (un alias 8.3 o un enlace no cuela).
+    - Plazo TOTAL para leer cada petición (cabeceras y cuerpo, plazo_peticion_s): antes el timeout era por
+      lectura y 64 conexiones mandando un byte cada 25 s dejaban el sitio sin servicio.
 """
 import functools
 import http.client
 import http.server
 import os
 import re
+import socket
 import sys
 import threading
 import urllib.parse
@@ -31,6 +44,8 @@ cabeceras_salto = {"connection", "keep-alive", "proxy-authenticate", "proxy-auth
 # Lo más grande que manda el panel por aquí es un plan de misión (JSON de pocos KB)
 cuerpo_max_bytes = 10 * 1024 * 1024
 timeout_conexion_s = 30
+# Plazo total para recibir una petición completa (línea, cabeceras y cuerpo) (R7A-12)
+plazo_peticion_s = 30.0
 max_conexiones = 64
 # Hosts a los que se redirige a https. SAMATI_SITIO_HOSTS (separados por coma) la cambia
 hosts_permitidos = {h.strip().lower() for h in os.environ.get(
@@ -49,7 +64,24 @@ extensiones_prohibidas = {".py", ".pyc", ".pyw", ".pyo", ".bak", ".old", ".orig"
 # .txt y .md solo bajo vendor/ y mapas/ (licencias de las librerías y del mapa)
 extensiones_solo_terceros = {".txt", ".md"}
 carpetas_terceros = ("vendor", "mapas")
-nombres_prohibidos = re.compile(r"secret|deploy_key|credential|password|token", re.IGNORECASE)
+nombres_prohibidos = re.compile(r"secret|deploy_key|credential|credencial|password|contrase|clave|token",
+                               re.IGNORECASE)
+# Lista blanca (R7A-11): solo esto se sirve. Lo de terceros (licencias, mapa, fuentes, sprites, source maps)
+# solo bajo carpetas_terceros, igual que antes .txt y .md
+extensiones_sitio = {".html", ".htm", ".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
+                     ".ico"}
+extensiones_terceros = {".json", ".txt", ".md", ".map", ".pbf", ".pmtiles", ".woff", ".woff2", ".ttf", ".otf", ""}
+# Nombres de dispositivo DOS (R7A-02): Windows los reconoce en cualquier carpeta y con cualquier extensión
+# ("COM8.html", "nul.txt"); los superíndices ¹²³ también valen para COM y LPT
+dispositivos_windows = re.compile(r"^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$|clock\$)$",
+                                  re.IGNORECASE)
+
+
+def es_dispositivo(parte: str) -> bool:
+    """El componente es un nombre de dispositivo de Windows: lo que va antes del primer "." (o ":"),
+    sin espacios al final, comparado sin mayúsculas."""
+    base = re.split(r"[.:]", parte, maxsplit=1)[0].rstrip(" ")
+    return bool(dispositivos_windows.match(base))
 
 
 class cuerpo_invalido(Exception):
@@ -65,25 +97,104 @@ def ruta_prohibida(ruta_url: str) -> bool:
     ruta = urllib.parse.unquote(ruta_url.split("?", 1)[0].split("#", 1)[0]).replace("\\", "/")
     partes = [p for p in ruta.split("/") if p]
     for parte in partes:
-        # ":" = flujo alterno de NTFS (::$DATA) o unidad; "." o espacio al final = alias de Windows
-        if ":" in parte or parte.endswith((".", " ")) or parte.startswith("."):
+        # ":" = flujo alterno de NTFS (::$DATA) o unidad; "." o espacio al final = alias de Windows;
+        # "~" = nombre corto 8.3 (R7A-11); nombre de dispositivo (R7A-02)
+        if ":" in parte or parte.endswith((".", " ")) or parte.startswith(".") or "~" in parte:
             return True
-        if "\x00" in parte:
+        if "\x00" in parte or es_dispositivo(parte):
             return True
     if not partes:
         return False
     nombre = partes[-1].lower()
     extension = os.path.splitext(nombre)[1]
-    if extension in extensiones_prohibidas or nombres_prohibidos.search(nombre) or nombre.endswith("~"):
+    if extension in extensiones_prohibidas or nombres_prohibidos.search(nombre):
         return True
     if extension in extensiones_solo_terceros and partes[0].lower() not in carpetas_terceros:
         return True
+    #Sin extensión puede ser una carpeta (se revisa en send_head con el disco); con extensión, lista blanca
+    if extension and extension not in extensiones_sitio and not (
+            extension in extensiones_terceros and partes[0].lower() in carpetas_terceros):
+        return True
     return False
+
+
+def archivo_servible(carpeta: str, ruta_local: str) -> bool:
+    """Revisión con el disco, después de ruta_prohibida (que ya descartó dispositivos sin tocar el disco):
+    la ruta real está dentro de la carpeta, es un archivo regular, su nombre real es el pedido (no un
+    alias 8.3) y su extensión está en la lista blanca para esa carpeta."""
+    raiz = os.path.normcase(os.path.realpath(carpeta))
+    real = os.path.realpath(ruta_local)
+    if os.path.commonpath([raiz, os.path.normcase(real)]) != raiz or not os.path.isfile(real):
+        return False
+    if os.path.normcase(os.path.basename(real)) != os.path.normcase(os.path.basename(ruta_local)):
+        return False
+    relativa = os.path.relpath(real, os.path.realpath(carpeta)).replace(os.sep, "/")
+    primera = relativa.split("/", 1)[0].lower()
+    extension = os.path.splitext(relativa)[1].lower()
+    if extension in extensiones_sitio:
+        return True
+    return extension in extensiones_terceros and primera in carpetas_terceros and "/" in relativa
 
 
 class manejador_sin_cache(http.server.SimpleHTTPRequestHandler):
     # Sin esto una conexión que no manda nada (o manda el cuerpo byte a byte) retiene un hilo para siempre
     timeout = timeout_conexion_s
+
+    def handle_one_request(self):
+        """Plazo total para recibir la petición (R7A-12): un vigía corta el socket si a los plazo_peticion_s
+        todavía se está leyendo (cabeceras o cuerpo). La respuesta (un .pmtiles grande por datos móviles)
+        no entra en el plazo: en cuanto se empieza a responder, el vigía ya no corta."""
+        self.candado_plazo = threading.Lock()
+        self.leyendo, self.cortada = True, False
+        vigia = threading.Timer(plazo_peticion_s, self.cortar_si_sigue_leyendo)
+        vigia.daemon = True
+        vigia.start()
+        try:
+            super().handle_one_request()
+        except OSError:
+            if not self.cortada:
+                raise
+            self.close_connection = True
+        finally:
+            vigia.cancel()
+
+    def cortar_si_sigue_leyendo(self):
+        with self.candado_plazo:
+            if not self.leyendo:
+                return
+            self.cortada = True
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def termino_de_leer(self):
+        with self.candado_plazo:
+            self.leyendo = False
+        return not self.cortada
+
+    def send_response_only(self, code, message=None):
+        if not self.termino_de_leer():
+            raise ConnectionAbortedError("petición cortada por el plazo")
+        super().send_response_only(code, message)
+
+    def send_head(self):
+        """GET/HEAD de archivos: solo un archivo regular de la lista blanca dentro de la carpeta (R7A-02/11).
+        ruta_prohibida ya corrió (sin tocar el disco); aquí se revisa con el disco antes de abrir."""
+        ruta = self.translate_path(self.path)
+        if os.path.isdir(ruta):
+            #La carpeta se resuelve a su index.html (o a la redirección con "/"): eso lo hace la base;
+            #list_directory ya responde 404
+            indice = os.path.join(ruta, "index.html")
+            if self.path.split("?", 1)[0].split("#", 1)[0].endswith("/") and not archivo_servible(self.directory, indice):
+                self.send_error(404)
+                return None
+            return super().send_head()
+        if not archivo_servible(self.directory, ruta):
+            self.send_error(404)
+            return None
+        return super().send_head()
 
     def redirigir_a_https(self):
         # Cloudflare avisa el esquema original; con http el login falla por CORS, así que se manda a https.
@@ -168,7 +279,11 @@ class manejador_sin_cache(http.server.SimpleHTTPRequestHandler):
             cuerpo = self.leer_cuerpo()
         except cuerpo_invalido as error:
             self.close_connection = True
-            self.send_error(error.codigo, error.mensaje)
+            if not self.cortada:
+                self.send_error(error.codigo, error.mensaje)
+            return True
+        #Cuerpo completo: desde aquí el vigía del plazo ya no corta (la espera a la API tiene su timeout)
+        if not self.termino_de_leer():
             return True
         cabeceras = {k: v for k, v in self.headers.items() if k.lower() not in cabeceras_salto}
         cabeceras["X-Forwarded-For"] = self.headers.get("X-Forwarded-For", self.client_address[0])
@@ -231,7 +346,7 @@ class manejador_sin_cache(http.server.SimpleHTTPRequestHandler):
         ignora Range y manda todo con 200, y entonces el mapa se queda sin fondo.
         Devuelve False si no aplica (carpeta, archivo inexistente o varios rangos): GET normal."""
         ruta = self.translate_path(self.path)
-        if not os.path.isfile(ruta):
+        if not archivo_servible(self.directory, ruta):
             return False
         pedido = re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", self.headers["Range"])
         if not pedido or pedido.group(1) == pedido.group(2) == "":

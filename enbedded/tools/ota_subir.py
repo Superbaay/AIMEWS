@@ -99,6 +99,22 @@ def compilar(proyecto):
 #  API
 # ---------------------------------------------------------------------------
 
+class sin_redirecciones(urllib.request.HTTPRedirectHandler):
+    """No sigue 30x (R7A-21): urllib copiaba X-OTA-Key a la URL de la redirección, aunque fuera otro host.
+    Un 30x llega como HTTPError y se informa."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+abridor = urllib.request.build_opener(sin_redirecciones)
+hosts_locales = ("127.0.0.1", "localhost", "::1")
+
+
+def es_local(api: str) -> bool:
+    return urllib.parse.urlsplit(api).hostname in hosts_locales
+
+
 def pedir(api, metodo, ruta, clave, cuerpo=None, tipo=None):
     #Solo http(s): una --api con file:// u otro esquema no debe abrir archivos locales
     if urllib.parse.urlsplit(api).scheme not in ("http", "https"):
@@ -108,9 +124,12 @@ def pedir(api, metodo, ruta, clave, cuerpo=None, tipo=None):
         cabeceras["Content-Type"] = tipo
     peticion = urllib.request.Request(f"{api}{ruta}", data=cuerpo, method=metodo, headers=cabeceras)  # noqa: S310 - esquema verificado
     try:
-        with urllib.request.urlopen(peticion, timeout=60) as respuesta:  # noqa: S310 - esquema verificado
+        with abridor.open(peticion, timeout=60) as respuesta:
             return json.loads(respuesta.read())
     except urllib.error.HTTPError as error:
+        if 300 <= error.code < 400:
+            salir(f"{metodo} {ruta} respondió {error.code} (redirección a {error.headers.get('Location')}): "
+                  "no se sigue para no reenviar la clave OTA a otro sitio")
         detalle = error.read().decode("utf-8", "replace")
         salir(f"{metodo} {ruta} respondió {error.code}: {detalle}")
     except urllib.error.URLError as error:
@@ -197,6 +216,8 @@ def main():
     argumentos.add_argument("--solo-subir", action="store_true")
     argumentos.add_argument("--forzar-version", action="store_true",
                             help="desplegar aunque la versión no sea mayor (el dron debe estar en modo banco)")
+    argumentos.add_argument("--permitir-remota", action="store_true",
+                            help="mandar la clave OTA a una --api que no es de esta PC (normalmente no sirve)")
     opciones = argumentos.parse_args()
 
     proyecto = Path(opciones.proyecto).resolve()
@@ -204,10 +225,14 @@ def main():
         salir(f"falta {ruta_clave}: arranca la API una vez y se crea sola")
     clave = ruta_clave.read_text(encoding="utf-8").strip()
     api = opciones.api.rstrip("/")
-    # La API solo acepta X-OTA-Key sin proxy delante (auditoría L3-08): por el túnel responde 401.
-    if urllib.parse.urlparse(api).hostname not in ("127.0.0.1", "localhost", "::1"):
-        print(f"Aviso: {api} no es local; la API rechaza X-OTA-Key por el túnel. Usa http://127.0.0.1:8001 "
-              "en la PC de la API.")
+    # La API solo acepta X-OTA-Key sin proxy delante (auditoría L3-08): por el túnel responde 401. Antes solo se
+    # avisaba y la clave se mandaba igual a cualquier host (R7A-21): ahora se aborta salvo --permitir-remota
+    if not es_local(api):
+        if not opciones.permitir_remota:
+            salir(f"{api} no es de esta PC: no se le manda la clave OTA (la API la rechaza por el túnel). "
+                  "Usa http://127.0.0.1:8001 en la PC de la API, o --permitir-remota si de verdad hace falta.")
+        if urllib.parse.urlsplit(api).scheme != "https":
+            print(f"Aviso: {api} no es https; la clave OTA viajaría sin cifrar.", file=sys.stderr)
 
     if not opciones.sin_compilar:
         compilar(proyecto)

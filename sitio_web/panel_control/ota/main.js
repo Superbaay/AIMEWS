@@ -332,7 +332,10 @@ function iniciar_ota() {
 
   const enlace = crear_enlace_ws({
     url: ws_url,
-    token: sesion.token,
+    // Se lee al abrir cada socket (R7A-13): otra pestaña pudo cambiar el token
+    token: token_de_la_pagina,
+    al_sin_sesion: () => registrar('La sesión cambió en otra pestaña: recarga la página para ver el progreso en vivo.', true),
+    al_rechazo_persistente: () => registrar('La API sigue rechazando el enlace en vivo: recarga la página.', true),
     al_mensaje(mensaje) {
       if (!mensaje.tipo && typeof mensaje.message === 'string') {
         if (mensaje.message === 'Unauthorized' || mensaje.message === 'Role insuficiente' || mensaje.message.startsWith('WebSocket error')) enlace.marcar_rechazada(mensaje.message);

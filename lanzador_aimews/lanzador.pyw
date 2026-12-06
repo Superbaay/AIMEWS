@@ -326,7 +326,7 @@ class servicio_proceso:
                 raise RuntimeError(f"No se inició {self.nombre}: {otro}.")
             carpeta_logs.mkdir(exist_ok=True)
             rotar_log(self.log)
-            entorno = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+            entorno = {**entorno_limpio(), "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
             with open(self.log, "ab") as salida:
                 marca = f"──── Iniciado desde el lanzador {datetime.now():%d/%m/%Y %H:%M:%S} ────\n"
                 salida.write(marca.encode("utf-8"))
@@ -353,6 +353,18 @@ class servicio_proceso:
             self.archivo_pid.unlink(missing_ok=True)
 
 
+#R7A-20: los servicios reales no heredan variables SAMATI_* de pruebas (SAMATI_DB_NOMBRE=SAMATI_sim_e2e por un
+#setx o una terminal de pruebas hacía que la API "real" usara la base y la clave de prueba, y el túnel la
+#publicaba). Solo pasan las de configuración real de la API y del sitio
+variables_samati_permitidas = ("SAMATI_SMTP_", "SAMATI_TELEGRAM_", "SAMATI_SITIO_HOSTS", "SAMATI_MONGO_TIMEOUT_MS")
+
+
+def entorno_limpio(base: dict | None = None) -> dict:
+    base = os.environ if base is None else base
+    return {k: v for k, v in base.items()
+            if not k.upper().startswith("SAMATI_") or k.upper().startswith(variables_samati_permitidas)}
+
+
 class servicio_api(servicio_proceso):
     """La API real (base SAMATI) en el 8001, que el túnel publica como api.superbaay.dev. Si en el
     8001 corre una API con OTRA base (p. ej. la de prueba del simulador, SAMATI_sim_e2e) es un
@@ -377,8 +389,21 @@ class servicio_api(servicio_proceso):
         return ("conflicto", f"API con base {self.base_externa} en :8001 · túnel bloqueado")
 
     def api_segura(self) -> bool:
-        """True si lo que escucha en el 8001 es la API con la base real (o no hay nada)."""
-        return self.estado[0] != "conflicto"
+        """True si lo que escucha en el 8001 es la API con la base real (o no hay nada). También revisa la
+        API lanzada por aquí (R7A-20): antes solo se miraba una API externa."""
+        if self.estado[0] == "conflicto":
+            return False
+        propio = self.proceso_propio()
+        if propio is None:
+            return True
+        try:
+            base = propio.environ().get("SAMATI_DB_NOMBRE", self.base_real)
+        except psutil.Error:
+            return False
+        if base != self.base_real:
+            self.base_externa = base
+            return False
+        return True
 
 
 class servicio_tunel(servicio_proceso):
@@ -400,7 +425,7 @@ class servicio_tunel(servicio_proceso):
             self.api.calcular_estado(pids_escuchando(), [])
             if not self.api.api_segura():
                 raise RuntimeError("No se abre el túnel: en el puerto 8001 hay una API que no usa la base "
-                                   f"SAMATI ({self.api.base_externa or 'desconocida'}, PID {self.api.pid_externo}). "
+                                   f"SAMATI ({self.api.base_externa or 'desconocida'}, PID {self.api.pid_externo or 'del lanzador'}). "
                                    "El túnel la publicaría en api.superbaay.dev. Ciérrala primero.")
         super().iniciar()
 
@@ -519,6 +544,9 @@ class lanzador(tk.Tk):
                              #dejaba en el log un ERROR "keepalive ping timeout" con traceback
                              [python_consola, "-m", "uvicorn", "main:app", "--host", "127.0.0.1",
                               "--port", "8001", "--ws", "websockets-sansio",
+                              #R7A-03: el primer mensaje de un WebSocket se lee antes de autenticar; por
+                              #defecto uvicorn acepta 16 MiB. El mayor legítimo es un frame de cámara (256 KiB)
+                              "--ws-max-size", "300000",
                               "--log-config", str(carpeta_lanzador / "uvicorn_log.json")],
                              cwd=api, puerto=8001, url="http://127.0.0.1:8001/docs",
                              marcas=("uvicorn", "main:app", "8001"))

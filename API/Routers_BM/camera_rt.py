@@ -30,6 +30,7 @@ import json
 import time
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Depends, status
 from fastapi.responses import Response
+from pymongo.errors import PyMongoError
 from Library import security_bm
 from Library import ws_bm
 
@@ -181,7 +182,7 @@ async def camera_source(websocket: WebSocket):
         await reject(websocket, "Only machine tokens can stream")
         return
     #El token dura 24 h: si la maquina se borro en ese tiempo, ya no puede transmitir
-    if not await asyncio.to_thread(ws_bm.machine_exists, name):
+    if not await ws_bm.machine_exists_o_cache(name):
         await reject(websocket, "Machine not found")
         return
 
@@ -225,7 +226,9 @@ async def camera_source(websocket: WebSocket):
                 #Un estado enorme se guardaria y se reenviaria a cada visor: se descarta
                 if text and len(text) <= max_status_bytes:
                     try:
-                        camera_status = json.loads(text)
+                        #NaN/Infinity -> None (R7A-16): un NaN guardado en last_status rompía el auth_ok de
+                        #cada visor nuevo (JSON.parse del navegador no lo acepta, patrón L2-01)
+                        camera_status = ws_bm.loads_finite(text)
                     except ValueError:
                         continue
                     if isinstance(camera_status, dict):
@@ -273,17 +276,24 @@ def build_command(message: dict) -> dict | None:
     return None
 
 
-async def viewer_role_ok(viewer: viewer_conn) -> bool:
+async def viewer_role_ok(viewer: viewer_conn, permitir_sin_base: bool = False) -> bool:
     """Rol vigente en la base (el del token puede ser viejo): bajar de rol o borrar a un usuario
-    corta su visor, igual que el /ws del panel (auditoría L1-07 / L3-05)."""
-    return await security_bm.rol_efectivo_async(viewer.token) in viewer_roles
+    corta su visor, igual que el /ws del panel (auditoría L1-07 / L3-05). Con Mongo caído lanza
+    PyMongoError, salvo con permitir_sin_base (security_bm.rol_sin_base, R7A-01)."""
+    role, _ = await security_bm.rol_tolerante_async(viewer.token, permitir_sin_base)
+    return role in viewer_roles
 
 
 async def viewer_role_watch(websocket: WebSocket, viewer: viewer_conn):
-    """Vuelve a leer el rol cada role_check_s; si ya no alcanza, avisa y cierra el visor."""
+    """Vuelve a leer el rol cada role_check_s; si ya no alcanza, avisa y cierra el visor.
+    Mongo caído no cierra el visor (R7A-01): se reintenta en la siguiente vuelta."""
     while True:
         await asyncio.sleep(role_check_s)
-        if not await viewer_role_ok(viewer):
+        try:
+            ok = await viewer_role_ok(viewer)
+        except PyMongoError:
+            continue
+        if not ok:
             await reject(websocket, "Role insuficiente")
             return
 
@@ -304,13 +314,29 @@ async def viewer_receiver(websocket: WebSocket, channel: camera_channel, viewer:
         if command is None:
             viewer.push_event({"type": "error", "message": "Invalid command"})
             continue
-        #Antes de mover la camara: el rol sigue vigente
-        if not await viewer_role_ok(viewer):
+        #Antes de mover la camara: el rol sigue vigente. Mover la cámara no es una acción de seguridad:
+        #con Mongo caído se responde el error sin cerrar el visor (R7A-01)
+        try:
+            ok = await viewer_role_ok(viewer)
+        except PyMongoError:
+            viewer.push_event({"type": "error", "message": "Base de datos no disponible"})
+            continue
+        if not ok:
             await reject(websocket, "Role insuficiente")
             return
         command["from"] = viewer.name
         if not await channel.send_to_source(command):
             viewer.push_event({"type": "error", "message": "Camera offline"})
+
+
+async def machine_known(machine: str) -> bool:
+    """La máquina está registrada. Con Mongo caído vale la que tenga la cámara conectada ahora (su token
+    se validó contra la base al conectarse)."""
+    try:
+        return await asyncio.to_thread(ws_bm.machine_exists, machine)
+    except PyMongoError:
+        channel = channels.get(machine)
+        return channel is not None and channel.source is not None
 
 
 @router.websocket("/ws/view")
@@ -320,21 +346,23 @@ async def camera_viewer(websocket: WebSocket):
     if first is None:
         return
     token, message = first
-    #Mismos permisos que el /ws del panel: personas con rol 4 u O5-1, con el rol leido en la base
-    if token.get("type") != "user" or await security_bm.rol_efectivo_async(token) not in viewer_roles:
+    #Mismos permisos que el /ws del panel: personas con rol 4 u O5-1, con el rol leido en la base.
+    #Mongo caído (R7A-01): el video sigue con el rol confirmado antes o el del JWT (rol_sin_base)
+    if token.get("type") != "user" or \
+            (await security_bm.rol_tolerante_async(token, permitir_sin_base=True))[0] not in viewer_roles:
         await reject(websocket, "Role insuficiente")
         return
     machine = message.get("machine")
-    if not isinstance(machine, str) or not await asyncio.to_thread(ws_bm.machine_exists, machine):
+    if not isinstance(machine, str) or not await machine_known(machine):
         await reject(websocket, "Machine not found")
         return
 
     channel = get_channel(machine)
     viewer = viewer_conn(websocket, token.get("name"), token)
-    await websocket.send_text(json.dumps({
-        "type": "auth_ok", "machine": machine, "online": channel.source is not None,
-        "fps": fps_target, "status": channel.last_status,
-    }))
+    auth_ok = {"type": "auth_ok", "machine": machine, "online": channel.source is not None,
+               "fps": fps_target, "status": channel.last_status}
+    #JSON estándar siempre (R7A-16): si el estado no se puede serializar sin NaN, va sin estado
+    await websocket.send_text(ws_bm.dumps_strict(auth_ok) or ws_bm.dumps_strict({**auth_ok, "status": None}))
     channel.viewers.add(viewer)
     #El ultimo frame conocido: el visor ve imagen al instante y no espera al siguiente
     if channel.last_frame is not None and channel.source is not None:

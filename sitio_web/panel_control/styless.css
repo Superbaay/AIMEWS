@@ -474,3 +474,25 @@
 .dialogo_confirmar form { display: flex; flex-direction: column; gap: 14px; }
 .dialogo_confirmar_titulo { margin: 0; font-weight: 600; }
 .dialogo_confirmar_botones { display: flex; justify-content: flex-end; gap: 12px; align-items: center; }
+
+/* Otra pestaña cambió la sesión o la API rechaza el enlace en vivo (sesion_panel.js avisar_recargar_pagina, R7A-13) */
+.aviso_recargar_sesion {
+  position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 50;
+  display: flex; align-items: center; gap: 14px; max-width: min(640px, calc(100vw - 24px));
+  padding: 12px 16px; border-radius: 12px; border: 1px solid rgba(242, 196, 107, .45);
+  background: #1b1a12; color: var(--color_texto); box-shadow: 0 12px 30px -12px rgba(0, 0, 0, .6);
+  font-size: var(--texto_sm); line-height: 1.45;
+}
+.aviso_recargar_sesion[hidden] { display: none; }
+.aviso_recargar_sesion .boton_primario { width: auto; flex: none; padding: 8px 16px; }
+
+/* Editores de planes: el waypoint 1 es el punto de control en seco (plan_mision.js marcar_punto_control, R7A-18) */
+.aviso_punto_control {
+  margin: 0; padding: 10px 12px; border-radius: 10px; border: 1px solid rgba(242, 196, 107, .4);
+  background: rgba(242, 196, 107, .08); color: var(--color_alerta); font-size: var(--texto_sm); line-height: 1.45;
+}
+.aviso_punto_control:empty { display: none; }
+.marca_punto_control {
+  display: inline-block; margin-left: 4px; padding: 1px 6px; border-radius: 6px; white-space: nowrap;
+  font-size: var(--texto_xs); color: var(--color_alerta); border: 1px solid rgba(242, 196, 107, .45);
+}

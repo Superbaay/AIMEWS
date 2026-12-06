@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -70,12 +71,36 @@ def guardar_token(token):
     ruta_token_vieja.unlink(missing_ok=True)
 
 
+class sin_redirecciones(urllib.request.HTTPRedirectHandler):
+    """No sigue 30x (R7A-21): urllib copiaba Authorization (y el cuerpo con la contraseña del login) a la URL
+    de la redirección, aunque fuera otro host. Un 30x llega como HTTPError."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+abridor = urllib.request.build_opener(sin_redirecciones)
+
+
+def api_insegura(api: str) -> bool:
+    """La API no es https ni de esta PC: el token y la contraseña viajarían sin cifrar."""
+    partes = urllib.parse.urlsplit(api)
+    return partes.scheme != "https" and partes.hostname not in ("127.0.0.1", "localhost", "::1")
+
+
 def abrir_url(peticion, timeout=10):
-    """urlopen solo para http(s): una --api con file:// u otro esquema no debe leer archivos locales (ruff S310)."""
+    """Solo http(s): una --api con file:// u otro esquema no debe leer archivos locales (ruff S310). Sin seguir
+    redirecciones: las peticiones llevan el token o la contraseña (R7A-21)."""
     url = peticion.full_url if isinstance(peticion, urllib.request.Request) else peticion
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         raise SystemExit(f"URL de la API no válida (solo http/https): {url}")
-    return urllib.request.urlopen(peticion, timeout=timeout)  # noqa: S310 - esquema verificado arriba
+    try:
+        return abridor.open(peticion, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        if 300 <= error.code < 400:
+            raise SystemExit(f"La API respondió {error.code} (redirección a {error.headers.get('Location')}): no se "
+                             "sigue para no mandar el token o la contraseña a otro sitio") from None
+        raise
 
 
 def extraer_token(respuesta):
@@ -284,6 +309,10 @@ def main():
     args = ap.parse_args()
     if args.logout:
         return logout()
+    if api_insegura(args.api):
+        #R7A-21: el login manda la contraseña y el resto el token; sin https fuera de esta PC van sin cifrar
+        print(f"Aviso: {args.api} no es https ni de esta PC: la contraseña y el token viajarían sin cifrar.",
+              file=sys.stderr)
     if args.login:
         return login(args.api)
     if any(not 1000 <= u <= 1500 for u in args.us):

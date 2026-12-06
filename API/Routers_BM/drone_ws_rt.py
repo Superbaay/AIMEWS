@@ -165,6 +165,11 @@ drone_actions = {
 declarable_actions = frozenset(drone_actions | {"ota"})
 #Lo único que entiende el firmware real (enlace_api.c): se asume si el dron no declara "acciones"
 firmware_actions = frozenset({"iniciar_autoprueba", "cero_altura"})
+#Acciones de seguridad (R7A-01): con Mongo caído siguen llegando al dron con el rol confirmado antes (o el
+#del JWT ya validado, ver security_bm.rol_sin_base). Las demás responden "Base de datos no disponible"
+safety_actions = frozenset({"paro_emergencia", "desarmar", "aterrizar", "regresar_casa", "abortar_mision",
+                            "mantener_posicion"})
+db_down_message = "Base de datos no disponible"
 #Acciones inofensivas que sin "machine" pueden ir a todos los drones; el resto exige destino
 broadcast_actions = frozenset({"iniciar_autoprueba", "cero_altura"})
 max_control_hz = 20                         # paquetes de palancas por segundo y panel (el panel manda 10)
@@ -781,7 +786,7 @@ async def drone_endpoint(websocket: WebSocket):
         await reject(websocket, "Only machine tokens can send telemetry")
         return
     #El token dura 24 h: si la máquina se borró en ese tiempo, ya no puede transmitir
-    if not await asyncio.to_thread(ws_bm.machine_exists, name):
+    if not await ws_bm.machine_exists_o_cache(name):
         await reject(websocket, "Machine not found")
         return
 
@@ -796,8 +801,8 @@ async def drone_endpoint(websocket: WebSocket):
         #menos de alive_s, se rechaza la nueva; si está callada (WiFi caído sin cierre), gana la nueva.
         #R3A-01: tampoco protege a una conexión cuyo token ya no vale (clave rotada o vencida): el dron
         #real, con la clave nueva, la reemplaza en el acto
-        viejo_vigente = old is not None and old.is_alive() and await asyncio.to_thread(
-            ws_bm.machine_token_vigente, getattr(old, "token", {}) or {})
+        viejo_vigente = old is not None and old.is_alive() and await ws_bm.machine_token_vigente_o_cache(
+            getattr(old, "token", {}) or {})
         if not viejo_vigente:
             manager.drones[name] = drone
     if viejo_vigente:
@@ -871,8 +876,11 @@ async def panel_auth(websocket: WebSocket) -> dict | None:
     if user is not None and user.get("type", "user") == "user" and user.get("name"):
         #El rol del token puede ser viejo (dura 24 h): manda el de la base si es menor. rol_efectivo
         #devuelve None si el usuario ya no existe o si su token_version cambió (contraseña o rol
-        #cambiados después de emitir el token, auditoría L1-06): eso es "Unauthorized"
-        user = {**user, "role": await security_bm.rol_efectivo_async(user)}
+        #cambiados después de emitir el token, auditoría L1-06): eso es "Unauthorized".
+        #Mongo caído (R7A-01): el panel se conecta igual con security_bm.rol_sin_base, para que el PARO
+        #y las palancas lleguen; panel_watchdog lo vuelve a revisar en cuanto la base responda
+        role, _ = await security_bm.rol_tolerante_async(user, permitir_sin_base=True)
+        user = {**user, "role": role}
     reason = None
     if user is None or user.get("type", "user") != "user" or not user.get("name") or user.get("role") is None:
         reason = "Unauthorized"
@@ -898,7 +906,9 @@ async def panel_control(panel: panel_conn, user: dict, info: dict):
         return
     if time.monotonic() - panel.role_checked >= role_check_s:
         panel.role_checked = time.monotonic()
-        if await security_bm.rol_efectivo_async(user) not in panel_roles:
+        #Con Mongo caído las palancas siguen (R7A-01): sirven para llevar el dron a un lugar seguro
+        role, _ = await security_bm.rol_tolerante_async(user, permitir_sin_base=True)
+        if role not in panel_roles:
             panel.push_event({"tipo": "control", "action": info.get("action"),
                               "api_response": {"message": "Role insuficiente"}})
             return
@@ -929,12 +939,21 @@ async def panel_receiver(websocket: WebSocket, panel: panel_conn, user: dict):
         if not isinstance(info, dict):
             continue
         if info.get("tipo") == "control":
-            await panel_control(panel, user, info)
+            try:
+                await panel_control(panel, user, info)
+            except PyMongoError:
+                panel.push_event({"tipo": "control", "action": info.get("action"),
+                                  "api_response": {"message": db_down_message}})
             continue
         #"accion" se acepta como sinónimo de "action" (así lo escribe el contrato de la geocerca)
         action = info.get("action", info.get("accion"))
         answer = {"tipo": "comando", "action": action, "name": user.get("name"), "role": user.get("role")}
-        answer["api_response"] = {"message": await panel_command(user, info, action)}
+        try:
+            message = await panel_command(user, info, action)
+        except PyMongoError:
+            #Nunca se cierra el /ws del panel por un error de la base (R7A-01)
+            message = db_down_message
+        answer["api_response"] = {"message": message}
         panel.push_event(answer)
 
 
@@ -942,7 +961,11 @@ async def panel_command(user: dict, info: dict, action) -> str:
     """Valida y reenvía un comando del panel. Devuelve el texto de api_response."""
     if action not in drone_actions:
         return "Unknown action"
-    if await security_bm.rol_efectivo_async(user) not in panel_roles:
+    try:
+        role, _ = await security_bm.rol_tolerante_async(user, permitir_sin_base=action in safety_actions)
+    except PyMongoError:
+        return db_down_message
+    if role not in panel_roles:
         return "Role insuficiente"
     machine = info.get("machine")
     #"machine" elige el dron; sin él solo las broadcast_actions van a todos

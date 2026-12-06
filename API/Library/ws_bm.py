@@ -64,7 +64,50 @@ def machine_token_current(token: dict) -> bool:
     con la clave vieja dejan de servir en /ws/machine y en la camara. Sin el campo (maquinas y tokens
     de antes) cuenta como 0. Bloquea (pymongo): se llama con asyncio.to_thread."""
     guardada = db.machine_rt.user.find_one({"name": token.get("name")}, {"token_version": 1})
+    recordar_maquina(token.get("name"), guardada)
     return guardada is not None and (token.get("tv") or 0) == (guardada.get("token_version") or 0)
+
+
+#Mongo caído (R7A-01): un dron o cámara que se reconecta (un corte de WiFi) durante la caída se acepta si lo
+#último que dijo la base de esa máquina coincide con su token, o si la base nunca se leyó para ella (la firma
+#y la fecha del JWT ya se validaron). Sin esto el PARO no llegaba al dron que se reconectó con la base caída.
+maquinas_confirmadas: dict[str, int | None] = {}
+max_maquinas_confirmadas = 2000
+
+
+def recordar_maquina(nombre, guardada: dict | None):
+    if not isinstance(nombre, str):
+        return
+    maquinas_confirmadas.pop(nombre, None)
+    maquinas_confirmadas[nombre] = None if guardada is None else (guardada.get("token_version") or 0)
+    while len(maquinas_confirmadas) > max_maquinas_confirmadas:
+        maquinas_confirmadas.pop(next(iter(maquinas_confirmadas)))
+
+
+async def machine_exists_o_cache(name: str) -> bool:
+    """machine_exists; con Mongo caído, la máquina cuenta como registrada salvo que la base ya haya dicho
+    que no existe (R7A-01)."""
+    try:
+        return await asyncio.to_thread(machine_exists, name)
+    except PyMongoError:
+        return maquinas_confirmadas.get(name, 0) is not None
+
+
+async def machine_token_vigente_o_cache(token: dict) -> bool:
+    try:
+        return await asyncio.to_thread(machine_token_vigente, token)
+    except PyMongoError:
+        return machine_token_sin_base(token)
+
+
+def machine_token_sin_base(token: dict) -> bool:
+    """Decisión sin Mongo para un token de máquina con firma y fecha ya validadas."""
+    if token_vencido(token):
+        return False
+    if token.get("name") not in maquinas_confirmadas:
+        return True
+    version = maquinas_confirmadas[token.get("name")]
+    return version is not None and (token.get("tv") or 0) == version
 
 
 async def reject(websocket: WebSocket, reason: str, clave_tipo: str):
@@ -108,11 +151,17 @@ async def receive_token(websocket: WebSocket, clave_tipo: str) -> tuple[dict, di
     except (asyncio.TimeoutError, ValueError, KeyError, HTTPException):
         await reject(websocket, "Unauthorized", clave_tipo)
         return None
-    #Token de maquina con token_version vieja (clave rotada): fuera. Mongo caido -> ConnectionFailure,
-    #que main.py convierte en cierre 1013
-    if decoded.get("type") == "machine" and not await asyncio.to_thread(machine_token_current, decoded):
-        await reject(websocket, "Unauthorized", clave_tipo)
-        return None
+    #Token de maquina con token_version vieja (clave rotada): fuera. Mongo caido: se decide con lo último
+    #que dijo la base (machine_token_sin_base, R7A-01) en vez de cerrar con 1013; vigilar_maquina lo vuelve
+    #a revisar cuando la base responda
+    if decoded.get("type") == "machine":
+        try:
+            vigente = await asyncio.to_thread(machine_token_current, decoded)
+        except PyMongoError:
+            vigente = machine_token_sin_base(decoded)
+        if not vigente:
+            await reject(websocket, "Unauthorized", clave_tipo)
+            return None
     return decoded, first
 
 

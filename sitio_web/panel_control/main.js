@@ -155,7 +155,8 @@ function iniciar_panel() {
   function crear_enlace() {
     return crear_enlace_ws({
       url: ws_url,
-      token: sesion.token,
+      // Se lee al abrir cada socket (R7A-13): otra pestaña pudo cambiar el token (cambio de contraseña o de usuario)
+      token: token_de_la_pagina,
       al_conectar: refrescar_estado_enlace,
       al_abrir: () => {
         registrar_evento('Conectado a la API. Enviando sesión…');
@@ -170,6 +171,14 @@ function iniciar_panel() {
         refrescar_estado_enlace();
       },
       al_reintento: (espera_ms) => registrar_evento(`Conexión cerrada. Reintento en ${Math.round(espera_ms / 1000)} s.`, true),
+      al_sin_sesion: () => {
+        registrar_evento('La sesión cambió en otra pestaña: recarga la página para volver a conectar.', true);
+        refrescar_estado_enlace();
+      },
+      al_rechazo_persistente: () => {
+        registrar_evento('La API sigue rechazando el enlace: se dejó de reintentar. Recarga la página.', true);
+        refrescar_estado_enlace();
+      },
     });
   }
 

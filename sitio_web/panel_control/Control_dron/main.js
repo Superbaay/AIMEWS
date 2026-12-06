@@ -481,7 +481,17 @@ function iniciar_control() {
     socket_camara = socket;
 
     socket.addEventListener('open', () => {
-      socket.send(JSON.stringify({ token: sesion.token, machine: maquina_actual }));
+      // El token se lee al abrir (R7A-13): si otra pestaña lo cambió, se manda el nuevo, no el de cuando cargó la página
+      const token = token_de_la_pagina();
+      if (!token) {
+        socket.cerrado_a_proposito = true;
+        socket.close(1000);
+        if (socket_camara === socket) socket_camara = null;
+        cambiar_estado_camara('error', 'La sesión cambió en otra pestaña: recarga la página para ver la cámara.');
+        return;
+      }
+      socket.token_enviado = token;
+      socket.send(JSON.stringify({ token, machine: maquina_actual }));
     });
 
     socket.addEventListener('message', (evento) => {
@@ -504,8 +514,16 @@ function iniciar_control() {
       if (evento.code === 1008) {
         const motivo = motivo_rechazo || evento.reason || 'Conexión rechazada';
         if (motivo === 'Unauthorized') {
+          // Solo se sale (y se borra el token) si el rechazado sigue siendo el guardado: si otra pestaña ya guardó uno
+          // nuevo, se vuelve a conectar con ese en vez de cerrar la sesión de todas las pestañas (R7A-13)
+          const token_guardado = leer_token();
+          if (token_guardado && token_guardado !== socket.token_enviado) {
+            registrar('Cámara: la sesión cambió en otra pestaña. Reconectando con la nueva…', 'error');
+            temporizador_camara = setTimeout(conectar_camara, 0);
+            return;
+          }
           registrar('La API rechazó la sesión. Redirigiendo…', 'error');
-          setTimeout(salir_del_panel, 1200);
+          setTimeout(() => { if (leer_token() === socket.token_enviado) salir_del_panel(); else if (!socket_camara) conectar_camara(); }, 1200);
           return;
         }
         const textos = { 'Machine not found': 'La máquina ya no existe en la API.', 'Role insuficiente': 'Tu rol no permite ver la cámara.' };
@@ -697,7 +715,8 @@ function iniciar_control() {
   // enlace_ws.js manda el token en el primer mensaje, reconecta con espera creciente y sale del panel si la API rechaza la sesión
   const enlace_api = crear_enlace_ws({
     url: ws_api_url,
-    token: sesion.token,
+    // Se lee al abrir cada socket (R7A-13): tras un cambio de contraseña en otra pestaña se manda el token nuevo
+    token: token_de_la_pagina,
     al_conectar: () => {
       api_autenticada = false;
       refrescar_estado_enlace();
@@ -722,6 +741,16 @@ function iniciar_control() {
       selector_maquina.disabled = true;
     },
     al_reintento: (espera_ms) => registrar(`Enlace de mandos cerrado. Reintento en ${Math.round(espera_ms / 1000)} s.`, 'error'),
+    al_sin_sesion: () => {
+      registrar('SIN MANDOS: la sesión cambió en otra pestaña. Recarga la página para volver a conectar.', 'error');
+      soltar_mandos();
+      refrescar_estado_enlace();
+    },
+    al_rechazo_persistente: () => {
+      registrar('SIN MANDOS: la API sigue rechazando el enlace; se dejó de reintentar. Recarga la página.', 'error');
+      soltar_mandos();
+      refrescar_estado_enlace();
+    },
   });
 
   function calcular_estado_enlace() {

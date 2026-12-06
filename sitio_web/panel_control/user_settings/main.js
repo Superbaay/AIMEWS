@@ -446,7 +446,11 @@ function iniciar_usuarios() {
         const respuesta = await enviar_json('/user/update_user_password', 'PATCH',
           { name: usuario.name, password: contrasena, password_actual });
         // Cambiar la propia invalida el token de esta sesión: la API devuelve uno nuevo
-        if (es_cuenta_propia(usuario) && typeof respuesta?.token === 'string') reemplazar_token(respuesta.token);
+        // y esta pestaña lo adopta ya (sesion_panel.js): su temporizador de vencimiento pasa al token nuevo (R7A-13)
+        if (es_cuenta_propia(usuario) && typeof respuesta?.token === 'string') {
+          reemplazar_token(respuesta.token);
+          revisar_token_guardado();
+        }
         campo_contrasena_editar.value = '';
         campo_password_actual.value = '';
         mostrar_resultado(nota_contrasena, 'Contraseña actualizada.');

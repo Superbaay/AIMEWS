@@ -3,8 +3,25 @@
 // Permisos de la API (machine_rt.py): ver y editar desde nivel 4; alta y baja solo O5-1.
 const rol_administrador = 'O5-1';
 const roles_con_acceso = ['4', rol_administrador];
-const patron_nombre_maquina = /^[A-Za-z0-9_.-]{3,32}$/;
+// Igual que la API (base_model_bm.patron_nombre): de 3 a 40. Antes el panel cortaba en 32 (R7A-15)
+const patron_nombre_maquina = /^[A-Za-z0-9_.-]{3,40}$/;
 const largo_minimo_contrasena = 8;
+
+// Revisa el nombre escrito. Devuelve { nombre, error } (error null = sirve).
+// maquina: la que se edita. Conservar su nombre no se valida, igual que en la API (def_bm.update_machine_rt solo valida
+// un nombre NUEVO): así una máquina con un nombre antiguo que ya no cumple las reglas sigue pudiendo cambiar su modelo
+// o su descripción. Se manda tal cual estaba guardado
+function revisar_nombre_maquina(texto, maquinas = [], maquina = null) {
+  if (maquina && (texto === maquina.name || texto.trim() === maquina.name)) return { nombre: maquina.name, error: null };
+  const nombre = texto.trim();
+  if (!patron_nombre_maquina.test(nombre)) {
+    return { nombre, error: 'El nombre debe tener de 3 a 40 caracteres: letras, números, punto, guion o guion bajo.' };
+  }
+  if (maquinas.some((otra) => otra.name === nombre && otra.number !== maquina?.number)) {
+    return { nombre, error: 'Ya existe una máquina con ese nombre.' };
+  }
+  return { nombre, error: null };
+}
 
 const sesion = leer_sesion();
 // Sin sesión (token vencido o borrado) se vuelve al login
@@ -78,15 +95,12 @@ function iniciar_maquinas() {
     return `#${String(numero).padStart(2, '0')}`;
   }
 
-  function validar_nombre(campo, numero_propio = null) {
-    const nombre = campo.value.trim();
-    if (!patron_nombre_maquina.test(nombre)) {
+  // maquina: la que se edita (null en el alta)
+  function validar_nombre(campo, maquina = null) {
+    const { nombre, error } = revisar_nombre_maquina(campo.value, maquinas, maquina);
+    if (error) {
       campo.classList.add('campo_entrada_invalido');
-      throw new Error('El nombre debe tener de 3 a 32 caracteres: letras, números, punto, guion o guion bajo.');
-    }
-    if (maquinas.some((maquina) => maquina.name === nombre && maquina.number !== numero_propio)) {
-      campo.classList.add('campo_entrada_invalido');
-      throw new Error('Ya existe una máquina con ese nombre.');
+      throw new Error(error);
     }
     return nombre;
   }
@@ -250,7 +264,7 @@ function iniciar_maquinas() {
     try {
       cuerpo = {
         number: maquina.number,
-        name: validar_nombre(campo_nombre_editar, maquina.number),
+        name: validar_nombre(campo_nombre_editar, maquina),
         model: validar_modelo(campo_modelo_editar),
         description: texto_opcional(campo_descripcion_editar),
       };

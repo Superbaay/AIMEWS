@@ -55,6 +55,8 @@ function iniciar_mapa_vivo(contexto) {
   const campo_altitud_defecto = document.getElementById('campo_altitud_defecto');
   const boton_altitud_todos = document.getElementById('boton_altitud_todos');
   const tabla_waypoints_cuerpo = document.getElementById('tabla_waypoints_cuerpo');
+  const aviso_punto_control = document.getElementById('aviso_punto_control');
+  if (aviso_punto_control) aviso_punto_control.textContent = texto_aviso_punto_control;   // plan_mision.js (R7A-18)
   const tabla_waypoints_vacia = document.getElementById('tabla_waypoints_vacia');
   const resumen_plan = document.getElementById('resumen_plan');
   const boton_vaciar_plan = document.getElementById('boton_vaciar_plan');
@@ -315,6 +317,7 @@ function iniciar_mapa_vivo(contexto) {
         celda.textContent = valor;
         fila.append(celda);
       }
+      marcar_punto_control(fila, indice);
       const celda_altitud = document.createElement('td');
       const campo = document.createElement('input');
       campo.type = 'number';
@@ -434,7 +437,8 @@ function iniciar_mapa_vivo(contexto) {
     const altitud = waypoints[0]?.altitude;
     texto_confirmacion_mision.textContent = '¿Enviar el plan #' + mision.plan_number + ' "' + plan_guardado.nombre + '" (' + mision.tipo + ', '
       + envio_pendiente.cantidad + ' waypoints) a ' + maquina + '? Con el dron armado en tierra, despega'
-      + (es_numero(altitud) ? ' a ' + altitud + ' m' : '') + ' hacia el primer waypoint.';
+      + (es_numero(altitud) ? ' a ' + altitud + ' m' : '') + ' hacia el primer waypoint. Ese waypoint es el punto de control en seco: '
+      + 'debe estar fuera del agua.';
     confirmacion_mision.hidden = false;
     refrescar();
     boton_confirmar_mision.focus();

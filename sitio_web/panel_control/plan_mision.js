@@ -126,6 +126,27 @@ function leer_errores_api(detalle) {
   });
 }
 
+// ===== Punto de control en seco (R7A-18) =====
+// El PRIMER waypoint del plan es el punto de control en seco: ahí se mide la referencia que luego se resta a todos los
+// demás puntos (SAMATI_simulador/simulador/mision.py, indice_control = 0). Si cae en una zona inundada, esa
+// profundidad se resta a todo el plan: las profundidades salen de menos (o negativas) y se pierden las alertas.
+// Los dos editores de planes (misiones/ y Control_dron/mapa_vivo.js) lo avisan con este texto y marcan la fila 1
+const texto_aviso_punto_control = 'El waypoint 1 es el punto de control en seco: ahí se toma la referencia que se resta a '
+  + 'todos los demás puntos. Ponlo FUERA DEL AGUA (suelo firme y seco). Si queda en una zona inundada, las profundidades '
+  + 'salen mal y se pierden las alertas.';
+const texto_marca_punto_control = 'control seco';
+
+// Marca la fila de la tabla de waypoints que es el punto de control (solo la del índice 0)
+function marcar_punto_control(fila, indice) {
+  if (indice !== 0) return;
+  fila.classList.add('fila_punto_control');
+  fila.title = (fila.title ? fila.title + ' · ' : '') + 'Punto de control en seco: debe estar fuera del agua';
+  const marca = document.createElement('span');
+  marca.className = 'marca_punto_control';
+  marca.textContent = texto_marca_punto_control;
+  fila.firstChild?.append(' ', marca);
+}
+
 // ===== Envío de una misión (contrato docs/mapa/contratos_mapa.md §7) =====
 // El panel ya NO manda waypoints: manda el número del plan guardado (POST /mission_plans) y la API carga el plan,
 // lo revalida, comprueba la geocerca con la última telemetría del dron y le manda al dron home, coordinates_list,

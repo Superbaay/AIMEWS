@@ -111,18 +111,124 @@ function salir_del_panel() {
   window.location.replace(ruta_inicio_sesion);
 }
 
+// ===== Token de esta pestaña frente al guardado (R7A-13) =====
+// Cada pestaña carga con el token que había guardado (sesion.token), pero el almacén es de todo el sitio: cambiar la
+// contraseña propia (user_settings → reemplazar_token) o iniciar sesión en otra pestaña lo reemplaza. Antes las
+// pestañas abiertas seguían mandando el token viejo a cada socket nuevo (la API lo rechazaba y el enlace de mandos
+// reintentaba cada segundo para siempre) y, al vencer el viejo, su temporizador borraba el token NUEVO y cerraba la
+// sesión en todas las pestañas.
+let sesion_pagina = null;               // el objeto sesion de la página (lo registra mostrar_datos_sesion)
+let temporizador_vencimiento = null;
+let aviso_recargar = null;
+const espera_maxima_temporizador_ms = 2147483647;   // setTimeout con más de 2^31-1 ms se dispara al instante
+
+// Token que debe mandar un socket que se abre AHORA (enlace_ws.js y la cámara de Control_dron):
+//   - el guardado sigue siendo el de la página: ese
+//   - es otro de la MISMA persona con el MISMO rol (cambió su contraseña): se adopta y la página sigue
+//   - es de otra persona u otro rol, o ya no hay sesión guardada: null, y se pide recargar. La página no se recarga
+//     sola: con el dron armado, recargar cortaría las palancas de golpe
+function token_de_la_pagina() {
+  const guardado = leer_token();
+  if (!sesion_pagina) return guardado;
+  if (guardado && guardado === sesion_pagina.token) return guardado;
+  const nueva = leer_sesion();
+  if (nueva && nueva.nombre === sesion_pagina.nombre && nueva.rol === sesion_pagina.rol) {
+    adoptar_sesion(nueva);
+    return nueva.token;
+  }
+  avisar_recargar_pagina(nueva
+    ? 'La sesión cambió en otra pestaña (otro usuario o rol). Recarga esta página para seguir.'
+    : 'La sesión se cerró en otra pestaña o venció. Recarga la página para volver a entrar.');
+  return null;
+}
+
+function adoptar_sesion(nueva) {
+  sesion_pagina.token = nueva.token;
+  sesion_pagina.expira = nueva.expira;
+  pintar_expiracion();
+  programar_vencimiento();
+  if (aviso_recargar) aviso_recargar.hidden = true;
+}
+
+function pintar_expiracion() {
+  const destino = document.getElementById('sesion_expira');
+  if (!destino || !sesion_pagina?.expira) return;
+  const fecha_expira = new Date(sesion_pagina.expira * 1000);
+  destino.textContent = fecha_expira.toLocaleString('es-MX', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+// Cierra la sesión justo cuando el token de la página deja de ser válido
+function programar_vencimiento() {
+  clearTimeout(temporizador_vencimiento);
+  temporizador_vencimiento = null;
+  if (!sesion_pagina?.expira) return;
+  const espera_ms = Math.max(0, Math.min(espera_maxima_temporizador_ms, sesion_pagina.expira * 1000 - Date.now()));
+  temporizador_vencimiento = setTimeout(vencer_sesion_pagina, espera_ms);
+}
+
+function vencer_sesion_pagina() {
+  temporizador_vencimiento = null;
+  // Un temporizador recortado al tope de setTimeout llega antes de tiempo
+  const falta_ms = sesion_pagina.expira * 1000 - Date.now();
+  const guardado = leer_token();
+  // Solo se borra el token si sigue siendo el de esta página: antes se borraba el NUEVO de otra pestaña
+  if (guardado && guardado !== sesion_pagina.token) {
+    if (token_de_la_pagina()) return;     // la misma persona con un token nuevo: adoptado y reprogramado
+    if (falta_ms > 1000) { programar_vencimiento(); return; }
+    // El guardado es de otra persona o rol: la sesión de ESTA página terminó, pero ese token no se toca
+    window.location.replace(ruta_inicio_sesion);
+    return;
+  }
+  if (falta_ms > 1000) { programar_vencimiento(); return; }
+  salir_del_panel();
+}
+
+// Otra pestaña cambió el token guardado (localStorage avisa con "storage"; sessionStorage y la cookie no avisan y por eso
+// cada socket vuelve a mirar al abrir). reemplazar_token borra y vuelve a guardar: se revisa el estado final
+function revisar_token_guardado() {
+  if (!sesion_pagina) return;
+  if (leer_token() === sesion_pagina.token) {
+    if (aviso_recargar) aviso_recargar.hidden = true;
+    return;
+  }
+  token_de_la_pagina();
+}
+
+window.addEventListener('storage', (evento) => {
+  if (evento.key !== null && evento.key !== clave_token) return;
+  setTimeout(revisar_token_guardado, 0);
+});
+
+// Aviso fijo arriba con un botón para recargar, armado con DOM (sin innerHTML)
+function avisar_recargar_pagina(texto) {
+  if (!aviso_recargar) {
+    aviso_recargar = document.createElement('div');
+    aviso_recargar.className = 'aviso_recargar_sesion';
+    aviso_recargar.setAttribute('role', 'alert');
+    const mensaje = document.createElement('span');
+    mensaje.className = 'aviso_recargar_sesion_texto';
+    const boton = document.createElement('button');
+    boton.type = 'button';
+    boton.className = 'boton_primario';
+    boton.textContent = 'Recargar';
+    boton.addEventListener('click', () => window.location.reload());
+    aviso_recargar.append(mensaje, boton);
+    aviso_recargar.texto = mensaje;
+    document.body.append(aviso_recargar);
+  }
+  aviso_recargar.texto.textContent = texto;
+  aviso_recargar.hidden = false;
+}
+
 // Barra superior y pie de la barra lateral: usuario, rol, expiración y cierre de sesión
 function mostrar_datos_sesion(sesion) {
+  sesion_pagina = sesion;
   const nombre_usuario = sesion.nombre || 'Usuario';
   document.getElementById('usuario_nombre').textContent = nombre_usuario;
   document.getElementById('usuario_avatar').textContent = nombre_usuario.charAt(0);
   document.getElementById('usuario_rol').textContent = sesion.rol || 'Sin rol';
-  if (sesion.expira) {
-    const fecha_expira = new Date(sesion.expira * 1000);
-    document.getElementById('sesion_expira').textContent = fecha_expira.toLocaleString('es-MX', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
-    // Cierra la sesión justo cuando el token deja de ser válido
-    setTimeout(salir_del_panel, sesion.expira * 1000 - Date.now());
-  }
+  pintar_expiracion();
+  programar_vencimiento();
   document.getElementById('boton_cerrar_sesion_panel').addEventListener('click', salir_del_panel);
 }
 

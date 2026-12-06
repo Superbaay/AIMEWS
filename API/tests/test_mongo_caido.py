@@ -37,15 +37,34 @@ def test_ruta_sin_mongo_da_503(cliente, monkeypatch):
     assert r.headers["retry-after"] == "15"
 
 
-def test_ws_dron_sin_mongo_cierra_1013(cliente, token_maquina, monkeypatch):
-    def falla(nombre):
+def test_ws_dron_sin_mongo_se_acepta_con_lo_ultimo_confirmado(cliente, token_maquina, monkeypatch):
+    """R7A-01: un dron que se reconecta con Mongo caído (antes: cierre 1013) entra con lo último que dijo
+    la base de él; así el PARO del panel le sigue llegando."""
+    ws_bm.recordar_maquina("sim_prueba", {"token_version": 0})
+    def falla(*_a, **_k):
         raise ServerSelectionTimeoutError("prueba")
     monkeypatch.setattr(ws_bm, "machine_exists", falla)
+    monkeypatch.setattr(ws_bm, "machine_token_current", falla)
     with cliente.websocket_connect("/ws/machine") as ws:
         ws.send_json({"token": token_maquina})
-        with pytest.raises(WebSocketDisconnect) as cierre:
-            ws.receive_json()
-    assert cierre.value.code == 1013
+        assert ws.receive_json()["tipo"] == "auth_ok"
+
+
+def test_ws_dron_sin_mongo_rechaza_maquina_que_la_base_dio_por_borrada(cliente, token_maquina, monkeypatch):
+    ws_bm.recordar_maquina("sim_prueba", None)          # lo último que dijo la base: no existe
+    def falla(*_a, **_k):
+        raise ServerSelectionTimeoutError("prueba")
+    monkeypatch.setattr(ws_bm, "machine_exists", falla)
+    monkeypatch.setattr(ws_bm, "machine_token_current", falla)
+    try:
+        with cliente.websocket_connect("/ws/machine") as ws:
+            ws.send_json({"token": token_maquina})
+            assert ws.receive_json()["message"] == "Unauthorized"
+            with pytest.raises(WebSocketDisconnect) as cierre:
+                ws.receive_json()
+        assert cierre.value.code == 1008
+    finally:
+        ws_bm.recordar_maquina("sim_prueba", {"token_version": 0})
 
 
 def test_timeout_corto():

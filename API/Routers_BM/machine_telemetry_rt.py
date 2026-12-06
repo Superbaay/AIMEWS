@@ -72,11 +72,20 @@ def mision_legacy(name: str, token: dict) -> dict:
     return mision
 
 
+def origen(token: dict) -> dict:
+    """Quién publica (R7A-17): una máquina publica con su nombre; un usuario rol 4 (pruebas desde el
+    panel) queda marcado como usuario y SIN nombre de máquina. Antes un usuario llamado como un dron
+    guardaba telemetría y autopruebas que no se distinguían de las de ese dron."""
+    if es_maquina(token):
+        return {"fuente": "maquina"}
+    return {"fuente": "usuario", "usuario": token.get("name")}
+
+
 @router.post("/test")
 def post_machine_telemetry_test(test: base_model_bm.auto_test_machine , token: dict = Depends(security_bm.verify_machine_or_role_4)):
     test.date = datetime.now(timezone.utc)
-    test.name = token.get("name")
-    db.machine_telemetry_init.insert_one(test.model_dump())
+    test.name = token.get("name") if es_maquina(token) else None
+    db.machine_telemetry_init.insert_one({**test.model_dump(), **origen(token)})
     return {"message": "Machine telemetry data inserted"}
 
 @router.get("/tests")
@@ -106,8 +115,8 @@ def get_machine_telemetry_sensor_data(machine_name: str | None = None, limit: in
 @router.post("/sensor_data")
 def post_machine_telemetry_rt(data: base_model_bm.sensor_data, token: dict = Depends(security_bm.verify_machine_or_role_4)):
     data.date = datetime.now(timezone.utc)
-    data.machine_name = token.get("name")
-    documento = data.model_dump()
+    data.machine_name = token.get("name") if es_maquina(token) else None
+    documento = {**data.model_dump(), **origen(token)}
     exigir_finito(documento)
     db.machine_telemetry_data.insert_one(documento)
     return {"message": "Machine telemetry data inserted "}

@@ -239,6 +239,26 @@ Modo banco: `"mision":{"mission_number":42,"tipo":"seco","demostracion":true,"ge
   {"latitude","longitude"}` si el dron lo declara (punto fijo: el simulador, su origen = despegue); si no, desde su
   posición GPS al pedir la misión; sin GPS, desde el home del plan (R6A-04). Un waypoint más lejos se rechaza antes de crear
   la misión. El simulador declara 1000 (DIST_MAX_WAYPOINT_M, medido desde su despegue).
+- **Modelo de la Tierra (R7A-09):** API y dron miden `distancia_max_m` con el MISMO haversine, R = 6 371 000 m
+  (`API/Library/mapa_bm.py` `distancia_m` = `SAMATI_simulador/simulador/enlace_api.py` `distancia_m`), desde
+  `origen_distancia`. Antes el simulador usaba su plano WGS-84 local (`contratos.xy_desde_latlon`) y a 1 km difería
+  1.5–4 m: la API mandaba misiones que el simulador rechazaba. Un dron que declare `distancia_max_m` debe medirla así.
+
+### 7.4c Punto de control y línea base (simulador, R7A-18 / R7A-19 / R7A-05)
+- **El PRIMER waypoint del plan es el control seco** (`mision.indice_control = 0`): debe ser un punto que no se
+  inunde (calle alta, banqueta, azotea). Se mide en las dos misiones (y otra vez al final de la ruta) y su nivel se
+  resta a todos los puntos para cancelar la deriva del barómetro. El editor del panel debe avisarlo.
+- Si en la inundada un punto sale más de `umbral_m` por DEBAJO del control, el control seguramente estaba inundado:
+  el `fin` lleva `"control_dudoso": true`, `profundidad_minima_m` e `indice_minimo`, y las alertas NO se callan: se
+  emiten con `"control_dudoso": true` y la profundidad medida respecto del punto más bajo de la ruta (cota inferior).
+- Una misión `inundado` necesita la `seco` del MISMO plan (la línea base vive en la memoria del simulador). Sin ella
+  (o si la seca no pasó por el control de esta) el simulador responde `{"evento":"rechazada","motivo":"… primero vuela
+  la misión en seco …"}` y la API la deja `rechazada`. En modo banco (`demostracion`) se acepta con
+  `"sin_linea_base": true` en `iniciada` y en `fin` (sin alertas).
+- Una `inundado` abortada con línea base emite ANTES de `abortada` las alertas de lo ya medido con
+  `"provisional": true, "sin_control_final": true` (mensaje "ALERTA PROVISIONAL …"); `abortada` lleva
+  `"provisional": true` y `"alertas"`, y después va `{"evento":"resultados","provisional":true,"resultados":[…]}`.
+  La API guarda esas alertas como cualquier otra (las banderas no están en su lista blanca: solo queda el mensaje).
 
 ### 7.5 Estados de una misión (L2-03)
 `enviada` → (`iniciada` | primer `waypoint`/`medicion`/`alerta`) → `en_curso` → `terminada` | `abortada`;

@@ -5,7 +5,8 @@ import time
 from contextlib import asynccontextmanager
 from fastapi import FastAPI,HTTPException,status,Depends,Request,WebSocket
 from fastapi.responses import JSONResponse
-from pymongo.errors import ConnectionFailure, DuplicateKeyError
+from jose import JWTError
+from pymongo.errors import ConnectionFailure, DuplicateKeyError, PyMongoError
 from fastapi.security import OAuth2PasswordRequestForm
 from  fastapi.middleware.cors import CORSMiddleware
 from Library import base_model_bm
@@ -27,6 +28,7 @@ from types import SimpleNamespace
 from Routers_BM import mapa_rt
 from Routers_BM.mission_plan_rt import router as mission_plan_rt
 from Library import db_bm
+from Library import notificaciones_bm
 from Library.escritor_bm import escritor_global, preparar_coleccion_telemetria
 
 
@@ -37,9 +39,20 @@ log = logging.getLogger("samati.api")
 reintento_base_s = 15
 
 
+#Hora de arranque de ESTE proceso: un aviso "enviando" de antes quedó a medias (R7A-10)
+arranque_api = datetime.now(timezone.utc)
+
+
 def preparar_base():
     db_bm.crear_indices()
     preparar_coleccion_telemetria()
+    try:
+        notificaciones_bm.retomar_al_arrancar(arranque_api)
+    except ConnectionFailure:
+        raise
+    except PyMongoError:
+        #Una escritura rechazada no impide arrancar: esas alertas siguen con su reenvío manual
+        log.exception("No se pudieron retomar los avisos a medio enviar")
 
 
 async def preparar_base_cuando_vuelva():
@@ -153,6 +166,91 @@ class poner_cabeceras_seguridad:
         await self.app(scope, receive, enviar)
 
 
+#Cuerpos antes de autenticar (R7A-03)
+#-------------------------------------
+#FastAPI lee y parsea el JSON ANTES de correr los Depends que piden el token: sin cuenta, cualquiera mandaba
+#cuerpos de hasta 100 MB por el túnel (unas 6 veces su tamaño en memoria antes del 401). Este middleware ASGI
+#corre antes de FastAPI: con cuerpo, exige un JWT con firma y fecha válidas (salvo el login y X-OTA-Key, que
+#se revisan en su ruta) y acota los cuerpos que no son multipart a max_cuerpo_bytes (413). Los multipart
+#(evidencia, firmware OTA) conservan sus límites propios, que ya cortan en stream (L3-07).
+max_cuerpo_bytes = 1_000_000
+rutas_sin_token = frozenset({"/token", "/machine_rt/token_machine"})
+metodos_con_cuerpo = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+class limitar_cuerpo:
+    def __init__(self, app, max_bytes: int = max_cuerpo_bytes):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    @staticmethod
+    async def responder(scope, receive, send, codigo: int, detalle: str, cabeceras: dict | None = None):
+        await JSONResponse(status_code=codigo, content={"detail": detalle}, headers=cabeceras)(scope, receive, send)
+
+    @staticmethod
+    def autorizado(ruta: str, cabeceras: dict) -> bool:
+        if ruta in rutas_sin_token:
+            return True
+        if ruta.startswith("/ota/") and b"x-ota-key" in cabeceras:
+            return True         # ota_rt.verify_O5_or_ota_key: solo desde esta PC y con la clave
+        autorizacion = cabeceras.get(b"authorization", b"").decode("latin-1")
+        tipo, _, token = autorizacion.partition(" ")
+        if tipo.lower() != "bearer" or not token.strip():
+            return False
+        try:
+            security_bm.decodificar(token.strip())
+        except JWTError:
+            return False
+        return True
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("method") not in metodos_con_cuerpo:
+            return await self.app(scope, receive, send)
+        cabeceras = {k.lower(): v for k, v in scope.get("headers", [])}
+        largo = cabeceras.get(b"content-length", b"").strip()
+        en_trozos = b"chunked" in cabeceras.get(b"transfer-encoding", b"").lower()
+        if not en_trozos and largo in (b"", b"0"):
+            return await self.app(scope, receive, send)
+        if not self.autorizado(scope.get("path", ""), cabeceras):
+            return await self.responder(scope, receive, send, status.HTTP_401_UNAUTHORIZED, "Not authenticated",
+                                        {"WWW-Authenticate": "Bearer"})
+        tipo = cabeceras.get(b"content-type", b"").split(b";")[0].strip().lower()
+        if tipo == b"multipart/form-data":
+            return await self.app(scope, receive, send)
+        if largo:
+            try:
+                declarado = int(largo)
+            except ValueError:
+                return await self.responder(scope, receive, send, status.HTTP_400_BAD_REQUEST, "Bad Content-Length")
+            if declarado > self.max_bytes:
+                return await self.responder(scope, receive, send, status.HTTP_413_CONTENT_TOO_LARGE, "Body too large")
+        #Se lee aquí (como mucho max_bytes) y se le entrega a FastAPI de una vez: también corta un
+        #Content-Length falso o un envío en trozos sin largo
+        cuerpo = bytearray()
+        while True:
+            mensaje = await receive()
+            if mensaje["type"] == "http.disconnect":
+                return None
+            cuerpo += mensaje.get("body", b"")
+            if len(cuerpo) > self.max_bytes:
+                return await self.responder(scope, receive, send, status.HTTP_413_CONTENT_TOO_LARGE, "Body too large")
+            if not mensaje.get("more_body", False):
+                break
+        entregado = False
+
+        async def recibir():
+            nonlocal entregado
+            if not entregado:
+                entregado = True
+                return {"type": "http.request", "body": bytes(cuerpo), "more_body": False}
+            return await receive()
+
+        await self.app(scope, recibir, send)
+
+
+#El primero que se agrega queda más adentro: los 401/413 de limitar_cuerpo también llevan las cabeceras
+#de seguridad y las de CORS (el panel puede leerlos)
+app.add_middleware(limitar_cuerpo)
 app.add_middleware(poner_cabeceras_seguridad)
 
 
@@ -196,6 +294,10 @@ def new_user(request: Request, user:base_model_bm.user_new,
     user_rt.confirmar_password_actual(request, token, user.password_actual)
     if def_bm.search_username(user.name) is not None:
         raise HTTPException(status.HTTP_409_CONFLICT,detail="User exist")
+    #Usuarios y máquinas no comparten nombre (R7A-17): los registros que guardan solo el nombre no
+    #distinguirían a un usuario de la máquina con el mismo
+    if def_bm.nombre_de_maquina(user.name):
+        raise HTTPException(status.HTTP_409_CONFLICT,detail="Name in use by a machine")
     user_dict = user.model_dump()           # sin password_actual (exclude=True)
     user_dict.pop("password_actual", None)
     user_dict["date"] = datetime.now(timezone.utc)

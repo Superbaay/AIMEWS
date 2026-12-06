@@ -67,7 +67,8 @@ from Library.db_bm import db, siguiente_numero
 estados_activos = ("enviada", "en_curso")
 estados_alerta = ("pendiente", "atendida", "descartada")
 tipos_mision = ("seco", "inundado")
-eventos_guardados = ("iniciada", "waypoint", "medicion", "alerta", "fin", "abortada", "rechazada")
+#"resultados" (R7A-05): el simulador lo manda tras abortar una inundada que ya midió agua, con provisional
+eventos_guardados = ("iniciada", "waypoint", "medicion", "alerta", "fin", "abortada", "rechazada", "resultados")
 #Fotos de las alertas: en API/uploads (ya está en .gitignore), nunca en git
 #Las pruebas usan otra carpeta con SAMATI_ALERTAS_DIR (ver tests/conftest.py)
 #Una API de prueba (otra base) usa su propia carpeta: el contador de alertas de su base empieza en 1 y
@@ -87,17 +88,23 @@ int64_max = 2 ** 63 - 1
 campos_medicion = ("indice", "valida", "latitud", "longitud", "distancia_m", "altura_dron_m",
                    "nivel_superficie_m", "profundidad_provisional_m", "n_lecturas", "descartadas",
                    "desviacion_m", "es_control", "intentos", "mensaje", "t")
-campos_alerta = ("indice", "latitud", "longitud", "profundidad_m", "umbral_m", "destino", "mensaje", "t")
+#provisional / sin_control_final (R7A-05): alerta emitida al abortar, sin pasar por el control final
+campos_alerta = ("indice", "latitud", "longitud", "profundidad_m", "umbral_m", "destino", "mensaje", "t",
+                 "provisional", "sin_control_final")
 
 #Forma de cada campo que puede traer un evento del dron
 campos_numero = ("distancia_m", "altura_dron_m", "nivel_superficie_m", "profundidad_provisional_m",
-                 "desviacion_m", "profundidad_m", "umbral_m", "t")
+                 "desviacion_m", "profundidad_m", "umbral_m", "t", "profundidad_minima_m")
 campos_contador = ("n_lecturas", "descartadas", "intentos")
-campos_bool = ("valida", "es_control")
+#provisional, sin_control_final (R7A-05), control_dudoso (R7A-18) y sin_linea_base (R7A-19): banderas del
+#simulador que antes se descartaban al guardar
+campos_bool = ("valida", "es_control", "provisional", "sin_control_final", "control_dudoso", "sin_linea_base")
+#Lo que el "fin" (o "resultados") deja en la misión además de los resultados
+campos_fin_mision = ("control_dudoso", "sin_linea_base", "profundidad_minima_m", "indice_minimo")
 campos_texto = ("mensaje", "motivo", "destino")
 #Filas de "resultados" del evento fin (simulador: mision.resultados_json)
 campos_resultado_numero = ("profundidad_m", "profundidad_real_m", "umbral_m")
-campos_resultado_bool = ("alerta", "sin_medicion", "es_control")
+campos_resultado_bool = ("alerta", "sin_medicion", "es_control", "control_dudoso", "sin_linea_base", "provisional")
 
 
 def ahora():
@@ -165,6 +172,10 @@ def validar_evento(evento) -> dict | None:
         return None
     if es_entero(evento.get("total"), 0, max_indice):
         limpio["total"] = evento["total"]
+    if es_entero(evento.get("indice_minimo"), 0, max_indice - 1):
+        limpio["indice_minimo"] = evento["indice_minimo"]
+    if nombre == "resultados" and es_entero(evento.get("parte"), 1, max_indice):
+        limpio["parte"] = evento["parte"]
     if mapa_bm.coordenada_valida(evento.get("latitud"), evento.get("longitud")):
         limpio["latitud"], limpio["longitud"] = evento["latitud"], evento["longitud"]
     for campo in campos_numero:
@@ -179,7 +190,7 @@ def validar_evento(evento) -> dict | None:
     for campo in campos_texto:
         if isinstance(evento.get(campo), str):
             limpio[campo] = evento[campo][:max_texto]
-    if nombre == "fin" and isinstance(evento.get("resultados"), list) \
+    if nombre in ("fin", "resultados") and isinstance(evento.get("resultados"), list) \
             and len(evento["resultados"]) <= max_indice:
         filas = [_fila_resultado(fila) for fila in evento["resultados"]]
         limpio["resultados"] = [fila for fila in filas if fila is not None]
@@ -264,7 +275,7 @@ def _mision_del_evento(machine: str, evento: dict) -> dict | None:
     activa = mision_activa(machine)
     if activa is not None:
         return activa
-    if evento["evento"] in ("fin", "abortada", "rechazada", "iniciada"):
+    if evento["evento"] in ("fin", "abortada", "rechazada", "iniciada", "resultados"):
         return None             # repetido o tardío: nunca crea una misión
     ultima = db.missions.find_one({"machine": machine}, sort=[("number", DESCENDING)])
     fin = _fin_utc(ultima) if ultima else None
@@ -345,11 +356,27 @@ def registrar_evento(machine: str, evento: dict, foto: bytes | None = None) -> d
         notificaciones_bm.notificar_en_segundo_plano(alerta)
         return alerta
 
+    if nombre == "resultados":
+        #R7A-05: resultados provisionales de una inundada abortada (llegan después de "abortada"). Solo se
+        #guardan en una misión abierta o abortada que aún no tenga resultados. Si no cupo en un mensaje llega
+        #en partes ("parte" 1..n): la 1 los pone y las demás se agregan
+        if "resultados" not in evento or not (abierta or mision.get("estado") == "abortada"):
+            return None
+        if evento.get("parte", 1) == 1:
+            if not mision.get("resultados"):
+                db.missions.update_one({"number": numero}, {"$set": {
+                    "resultados": evento["resultados"], "resultados_provisionales": bool(evento.get("provisional")),
+                    **solo(evento, campos_fin_mision)}})
+        elif "resultados_provisionales" in mision:
+            db.missions.update_one({"number": numero, f"resultados.{max_indice - 1}": {"$exists": False}},
+                                   {"$push": {"resultados": {"$each": evento["resultados"]}}})
+        return None
+
     if not abierta:
         return None             # fin / abortada repetidos: la misión ya está cerrada
 
     if nombre == "fin":
-        cambios = {"estado": "terminada", "fin": ahora()}
+        cambios = {"estado": "terminada", "fin": ahora(), **solo(evento, campos_fin_mision)}
         if "resultados" in evento:
             cambios["resultados"] = evento["resultados"]
         db.missions.update_one({"number": numero}, {"$set": cambios})

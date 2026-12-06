@@ -247,19 +247,28 @@ _reenvios: deque = deque()
 _reenvios_lock = threading.Lock()
 
 
-def _cupo_reenvio(gastar: bool) -> bool:
-    """¿Queda cupo global de reenvíos manuales? Con gastar=True además toma un lugar. Se consulta antes
-    de reclamar la alerta y se gasta solo si de verdad se va a enviar: antes un 429 por "reciente" también
-    lo gastaba y 9 de esos dejaban sin reenvíos a todos por 10 min (R6A-01)."""
+def _tomar_cupo() -> float | None:
+    """Toma un lugar del cupo global de reenvíos manuales (atómico) y devuelve su marca, o None si no queda.
+    Se toma ANTES de reclamar la alerta y se devuelve con _devolver_cupo si al final no se envía ("reciente",
+    "no_existe" o un error de la base): así un 429 por "reciente" no gasta cupo (R6A-01) y N reenvíos en
+    paralelo no pasan todos una consulta previa al gasto (R7A-06: antes se consultaba y se gastaba por
+    separado, y el resultado del gasto se ignoraba)."""
     ahora = time.monotonic()
     with _reenvios_lock:
         while _reenvios and ahora - _reenvios[0] > ventana_reenvios_s:
             _reenvios.popleft()
         if len(_reenvios) >= max_reenvios:
-            return False
-        if gastar:
-            _reenvios.append(ahora)
-        return True
+            return None
+        _reenvios.append(ahora)
+        return ahora
+
+
+def _devolver_cupo(marca: float):
+    with _reenvios_lock:
+        try:
+            _reenvios.remove(marca)
+        except ValueError:
+            pass        # ya salió de la ventana
 
 
 def notificar(numero: int, forzar: bool = False) -> dict:
@@ -279,17 +288,24 @@ def notificar(numero: int, forzar: bool = False) -> dict:
         filtro["$or"] = [{"notificacion": {"$exists": False}},
                          {"notificacion.estado": {"$in": list(estados_sin_entregar)}},
                          {"notificacion.fecha": {"$lt": limite}}]
-        if not _cupo_reenvio(gastar=False):
+        marca = _tomar_cupo()
+        if marca is None:
             return {"estado": "limite"}
-    alerta = db.alerts.find_one_and_update(
-        filtro, {"$set": {"notificacion": {"estado": "enviando", "fecha": datetime.now(timezone.utc)}}},
-        projection={"_id": 0})
+    try:
+        alerta = db.alerts.find_one_and_update(
+            filtro, {"$set": {"notificacion": {"estado": "enviando", "fecha": datetime.now(timezone.utc)}}},
+            projection={"_id": 0})
+        if alerta is None and forzar:
+            existe = db.alerts.find_one({"number": numero}, {"_id": 1}) is not None
+    except BaseException:
+        if forzar:
+            _devolver_cupo(marca)
+        raise
     if alerta is None:
-        if forzar and db.alerts.find_one({"number": numero}, {"_id": 1}) is not None:
-            return {"estado": "reciente"}
-        return {"estado": "ya_avisada" if not forzar else "no_existe"}
-    if forzar:
-        _cupo_reenvio(gastar=True)
+        if forzar:
+            _devolver_cupo(marca)       # no se envía nada: el lugar vuelve al cupo
+            return {"estado": "reciente" if existe else "no_existe"}
+        return {"estado": "ya_avisada"}
     estado = enviar_alerta(alerta)
     db.alerts.update_one({"number": numero}, {"$set": {"notificacion": estado}})
     return estado
@@ -313,19 +329,58 @@ def _enviar_pendientes():
 
 
 def _hilo_pendientes():
+    fallo = False
     try:
         _enviar_pendientes()
     except Exception:
+        fallo = True
         registro.exception("Avisos pendientes: error inesperado")
     finally:
-        _soltar_hilo()
+        _soltar_hilo(fallo)
 
 
-def _soltar_hilo():
+#R7A-08: si reclamar una "pendiente" falla (la base acepta lecturas pero no escrituras), relanzar en el acto
+#era un bucle de miles de hilos y trazas por segundo. Tras un fallo se reintenta con espera creciente
+#(1 s, 2 s, 4 s... hasta 5 min) y un solo temporizador a la vez; la primera vuelta buena la reinicia.
+espera_reintento_min_s = 1.0
+espera_reintento_max_s = 300.0
+_reintento = {"espera": 0.0, "temporizador": None}
+_reintento_lock = threading.Lock()
+
+
+def _programar_reintento():
+    with _reintento_lock:
+        if _reintento["temporizador"] is not None:
+            return
+        espera = min(espera_reintento_max_s, max(espera_reintento_min_s, _reintento["espera"] * 2))
+        _reintento["espera"] = espera
+        temporizador = threading.Timer(espera, _reintentar_pendientes)
+        temporizador.daemon = True
+        _reintento["temporizador"] = temporizador
+    registro.warning("Avisos pendientes: la base falló; se reintenta en %.0f s", espera)
+    temporizador.start()
+
+
+def _reintentar_pendientes():
+    with _reintento_lock:
+        _reintento["temporizador"] = None
+    if _hilos.acquire(blocking=False):
+        threading.Thread(target=_hilo_pendientes, name="aviso_pendientes", daemon=True).start()
+    else:
+        _programar_reintento()      # todos ocupados: el que termine revisa las pendientes; por si acaso
+
+
+def _soltar_hilo(fallo: bool = False):
     """Suelta el lugar y, si mientras tanto quedó alguna "pendiente", intenta tomarlo de nuevo para ella.
     Junto con el segundo intento de notificar_en_segundo_plano cierra la ventana en que una alerta se
-    marcaba pendiente justo antes de soltar y nadie la volvía a tomar (R6A-03)."""
+    marcaba pendiente justo antes de soltar y nadie la volvía a tomar (R6A-03). Si este hilo terminó con
+    error de la base no se relanza en el acto: se programa un reintento con espera (R7A-08)."""
     _hilos.release()
+    if fallo:
+        _programar_reintento()
+        return
+    with _reintento_lock:
+        _reintento["espera"] = 0.0
     try:
         hay_pendiente = db.alerts.find_one({"notificacion.estado": "pendiente"}, {"_id": 1}) is not None
     except Exception:
@@ -338,13 +393,36 @@ def _soltar_hilo():
 
 
 def _en_hilo(numero: int):
+    fallo = False
     try:
         notificar(numero)
         _enviar_pendientes()
     except Exception:
+        fallo = True
         registro.exception("Aviso de la alerta %s: error inesperado", numero)
     finally:
-        _soltar_hilo()
+        _soltar_hilo(fallo)
+
+
+def retomar_al_arrancar(arranque: datetime) -> int:
+    """R7A-10: al arrancar (con Mongo listo), las alertas que quedaron "enviando" de antes del arranque
+    (el proceso murió a mitad del envío) vuelven a "pendiente", y si hay pendientes se lanza el hilo que
+    las envía. Antes esperaban a que llegara OTRA alerta, o un reenvío manual pasados 5 min. Devuelve
+    cuántas pasaron de "enviando" a "pendiente". Bloquea (pymongo)."""
+    #Sin zona horaria (UTC), igual que en notificar: mongomock no compara con un datetime con zona
+    antes = arranque.astimezone(timezone.utc).replace(tzinfo=None)
+    retomadas = db.alerts.update_many(
+        {"notificacion.estado": "enviando", "notificacion.fecha": {"$lt": antes}},
+        {"$set": {"notificacion.estado": "pendiente", "notificacion.error": "la API se reinició durante el envío"}},
+    ).modified_count
+    if retomadas:
+        registro.warning("Avisos: %d alerta(s) quedaron a medio enviar antes del arranque; se reenvían", retomadas)
+    if not canales_activos():
+        return retomadas
+    if db.alerts.find_one({"notificacion.estado": "pendiente"}, {"_id": 1}) is not None \
+            and _hilos.acquire(blocking=False):
+        threading.Thread(target=_hilo_pendientes, name="aviso_pendientes", daemon=True).start()
+    return retomadas
 
 
 def notificar_en_segundo_plano(alerta: dict):
