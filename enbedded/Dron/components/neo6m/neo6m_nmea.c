@@ -21,8 +21,15 @@ bool neo6m_nmea_checksum_ok(const char *line)
     const char *p = line + 1;
     while (*p && *p != '*') x ^= (uint8_t)*p++;
     if (*p != '*') return false;
+    /* L7-08: p[1] y p[2] solo se leen si existen (antes, una línea que acababa en "*"
+     * leía 1 byte fuera de la cadena), y tras "*hh" solo puede venir el fin de línea. */
+    if (!p[1] || !p[2]) return false;
     int hi = hexval(p[1]), lo = hexval(p[2]);
-    return hi >= 0 && lo >= 0 && x == (uint8_t)((hi << 4) | lo);
+    if (hi < 0 || lo < 0 || x != (uint8_t)((hi << 4) | lo)) return false;
+    for (const char *q = p + 3; *q; q++) {
+        if (*q != '\r' && *q != '\n') return false;
+    }
+    return true;
 }
 
 /* Parte la frase en campos (los campos vacíos quedan como ""). */
@@ -42,28 +49,77 @@ static int split(char *s, char *f[], int max)
     return n;
 }
 
-/* "ddmm.mmmm" + 'N'/'S' -> grados decimales. */
-static bool coord(const char *v, const char *hemi, double *out)
+static bool es_digito(char c) { return c >= '0' && c <= '9'; }
+
+/* "ddmm.mmmm" (latitud) o "dddmm.mmmm" (longitud) + hemisferio -> grados decimales.
+ * L7-07: se valida TODO (solo dígitos y un punto, minutos < 60, |lat| <= 90, |lon| <= 180 y
+ * hemisferio exacto N/S o E/W). Si algo falla devuelve false y *out NO cambia: quien llama
+ * marca la posición como no válida (no se mezcla con la de la época anterior). */
+static bool coord(const char *v, const char *hemi, bool es_lat, double *out)
 {
-    if (!v[0] || !hemi[0]) return false;
+    if (!v[0] || !hemi[0] || hemi[1]) return false;
+    char positivo = es_lat ? 'N' : 'E', negativo = es_lat ? 'S' : 'W';
+    if (hemi[0] != positivo && hemi[0] != negativo) return false;
+    int enteros = 0, puntos = 0, decimales = 0;
+    for (const char *p = v; *p; p++) {
+        if (*p == '.') {
+            if (++puntos > 1) return false;
+        } else if (es_digito(*p)) {
+            if (puntos) decimales++;
+            else enteros++;
+        } else {
+            return false;
+        }
+    }
+    if (enteros != (es_lat ? 4 : 5) || decimales > 7) return false;
     double raw = strtod(v, NULL);
     int deg = (int)(raw / 100.0);
-    double r = deg + (raw - deg * 100.0) / 60.0;
-    *out = (hemi[0] == 'S' || hemi[0] == 'W') ? -r : r;
+    double min = raw - deg * 100.0;
+    if (min < 0.0 || min >= 60.0) return false;
+    double r = deg + min / 60.0;
+    if (r > (es_lat ? 90.0 : 180.0)) return false;
+    *out = (hemi[0] == negativo) ? -r : r;
     return true;
 }
 
+static int dos_digitos(const char *t) { return (t[0] - '0') * 10 + (t[1] - '0'); }
+
+/* L7-09: "hhmmss[.sss]" con dígitos y en rango; si no, la hora queda NO válida. */
 static void parse_time(neo6m_data_t *d, const char *t)
 {
-    if (strlen(t) < 6) {
-        d->time_valid = false;
-        return;
+    d->time_valid = false;
+    if (strlen(t) < 6) return;
+    for (int i = 0; i < 6; i++) {
+        if (!es_digito(t[i])) return;
     }
-    d->hour = (t[0] - '0') * 10 + (t[1] - '0');
-    d->minute = (t[2] - '0') * 10 + (t[3] - '0');
-    d->second = (t[4] - '0') * 10 + (t[5] - '0');
+    if (t[6] && t[6] != '.') return;
+    for (const char *p = t + (t[6] ? 7 : 6); *p; p++) {
+        if (!es_digito(*p)) return;
+    }
+    int h = dos_digitos(t), m = dos_digitos(t + 2), s = dos_digitos(t + 4);
+    if (h > 23 || m > 59 || s > 60) return;   /* 60 = segundo intercalar */
+    d->hour = (uint8_t)h;
+    d->minute = (uint8_t)m;
+    d->second = (uint8_t)s;
     d->millis = (t[6] == '.') ? (uint16_t)lroundf(strtof(t + 6, NULL) * 1000.0f) : 0;
+    if (d->millis > 999) d->millis = 999;
     d->time_valid = true;
+}
+
+/* "ddmmyy" con dígitos, día 1..31 y mes 1..12. */
+static void parse_date(neo6m_data_t *d, const char *f)
+{
+    d->date_valid = false;
+    if (strlen(f) != 6) return;
+    for (int i = 0; i < 6; i++) {
+        if (!es_digito(f[i])) return;
+    }
+    int dia = dos_digitos(f), mes = dos_digitos(f + 2);
+    if (dia < 1 || dia > 31 || mes < 1 || mes > 12) return;
+    d->day = (uint8_t)dia;
+    d->month = (uint8_t)mes;
+    d->year = (uint16_t)(2000 + dos_digitos(f + 4));
+    d->date_valid = true;
 }
 
 static float fnum(const char *s, float def)
@@ -75,21 +131,20 @@ static void parse_rmc(neo6m_data_t *d, char *f[], int n)
 {
     if (n < 10) return;
     parse_time(d, f[1]);
-    d->valid = f[2][0] == 'A';
+    d->valid = f[2][0] == 'A' && f[2][1] == '\0';
     if (d->valid) {
-        coord(f[3], f[4], &d->lat);
-        coord(f[5], f[6], &d->lon);
+        /* Se validan las dos ANTES de escribir: o las dos nuevas, o la posición no vale. */
+        double lat, lon;
+        if (coord(f[3], f[4], true, &lat) && coord(f[5], f[6], false, &lon)) {
+            d->lat = lat;
+            d->lon = lon;
+        } else {
+            d->valid = false;
+        }
     }
     d->speed_kmh = fnum(f[7], 0) * 1.852f;  // nudos -> km/h
     d->course_deg = fnum(f[8], 0);
-    if (strlen(f[9]) == 6) {
-        d->day = (f[9][0] - '0') * 10 + (f[9][1] - '0');
-        d->month = (f[9][2] - '0') * 10 + (f[9][3] - '0');
-        d->year = 2000 + (f[9][4] - '0') * 10 + (f[9][5] - '0');
-        d->date_valid = true;
-    } else {
-        d->date_valid = false;
-    }
+    parse_date(d, f[9]);
 }
 
 static void parse_gga(neo6m_data_t *d, char *f[], int n)
@@ -98,8 +153,14 @@ static void parse_gga(neo6m_data_t *d, char *f[], int n)
     parse_time(d, f[1]);
     d->quality = (uint8_t)atoi(f[6]);
     if (d->quality) {
-        coord(f[2], f[3], &d->lat);
-        coord(f[4], f[5], &d->lon);
+        double lat, lon;
+        if (coord(f[2], f[3], true, &lat) && coord(f[4], f[5], false, &lon)) {
+            d->lat = lat;
+            d->lon = lon;
+        } else {
+            d->quality = 0;   /* coordenada rota: esta frase no da fix (L7-07) */
+            return;
+        }
         d->alt_m = fnum(f[9], 0);
         d->geoid_sep_m = fnum(f[11], 0);
     }
@@ -152,6 +213,24 @@ esp_err_t neo6m_nmea_parse(neo6m_data_t *d, const char *line)
     else if (!strcmp(type, "GSV")) parse_gsv(d, f, n);
     else return ESP_ERR_NOT_SUPPORTED;  // VTG, GLL, TXT...: válidas pero no usadas
     return ESP_OK;
+}
+
+size_t neo6m_ubx_copy(uint8_t *dst, size_t max, const uint8_t *src, size_t len, bool *truncated)
+{
+    size_t n = len < max ? len : max;
+    if (!dst || !src) n = 0;
+    if (n) memcpy(dst, src, n);
+    if (truncated) *truncated = len > n;
+    return n;
+}
+
+void neo6m_epoch_close(neo6m_data_t *d, int64_t now_us, int64_t max_age_us)
+{
+    /* L7-12: sin un RMC reciente, la posición y "valid" son de una época vieja. */
+    if (d->rmc_us == 0 || now_us - d->rmc_us > max_age_us) {
+        d->valid = false;
+        d->quality = 0;
+    }
 }
 
 size_t neo6m_ubx_frame(uint8_t cls, uint8_t id, const void *payload, uint16_t len, uint8_t *out,

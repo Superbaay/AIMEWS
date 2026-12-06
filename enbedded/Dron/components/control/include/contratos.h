@@ -112,6 +112,11 @@ typedef struct {
 } orientacion_imu_t;
 
 #define ORIENTACION_IMU_GY521_ARRIBA  { .eje = {0, 1, 2}, .signo = {1, -1, -1} }
+/* Montaje REAL del dron v1m (calibrado el 3-dic-2026 con la página samati-motores-web, pestaña
+ * «Orientación»): la IMU está girada 90° sobre Z respecto a GY521_ARRIBA. Con GY521_ARRIBA, bajar el
+ * lado derecho movía el cabeceo y levantar la nariz movía el alabeo (–): el control corregía en el eje
+ * equivocado. cuerpo = (−y_s, −x_s, −z_s); determinante +1 (rotación, no espejo). */
+#define ORIENTACION_IMU_SAMATI_V1M    { .eje = {1, 0, 2}, .signo = {-1, -1, -1} }
 
 /* Muestra del IMU YA en el marco FRD. */
 typedef struct {
@@ -130,6 +135,12 @@ typedef struct {
     float q_angulo;     /* varianza del proceso del ángulo   (°^2 por paso) */
     float q_sesgo;      /* varianza del proceso del sesgo    ((°/s)^2 por paso) */
     float r_medida;     /* varianza de la medida del acelerómetro (°^2) */
+    /* R6F-05: confianza adaptativa en el acelerómetro. R efectiva = r_medida ·
+     * (1 + (desvío/acel_tol_g)² + (giro/giro_ref_dps)²), con desvío = | |f| − 1 g | (f filtrada) y
+     * giro = módulo del giro filtrado (≈ 1 s). En vuelo sostenido (crucero, círculo) el acelerómetro
+     * mide casi solo el empuje y no la gravedad: así no arrastra la actitud. 0 = sin adaptación. */
+    float acel_tol_g;
+    float giro_ref_dps;
 } kalman_ajuste_t;
 
 /* Valores de PARTIDA (Fase 2 los ajusta con datos reales grabados en el banco).
@@ -137,7 +148,14 @@ typedef struct {
  * acelerómetro: ±3° de ruido por vibración -> ~3 °^2. Con estos valores la prueba
  * sintética (sesgo 0.5 °/s, ruido ±3°) da ~0.04° RMS, contra ~0.25° del complementario.
  * q_sesgo un poco mayor que el óptimo sintético (1e-9) para seguir la deriva térmica real. */
-#define KALMAN_AJUSTE_DEFECTO   { .q_angulo = 1e-5f, .q_sesgo = 1e-8f, .r_medida = 3.0f }
+#define KALMAN_ACEL_TOL_G_DEFECTO   0.01f
+#define KALMAN_GIRO_REF_DPS_DEFECTO 2.0f
+#define KALMAN_AJUSTE_DEFECTO   { .q_angulo = 1e-5f, .q_sesgo = 1e-8f, .r_medida = 3.0f, \
+                                  .acel_tol_g = KALMAN_ACEL_TOL_G_DEFECTO, .giro_ref_dps = KALMAN_GIRO_REF_DPS_DEFECTO }
+#define KALMAN_FACTOR_R_MAX     1.0e4f  /* tope de la R adaptativa (x r_medida) */
+#define KALMAN_TAU_F_S          0.05f   /* paso bajo del vector f para su módulo (quita la vibración) */
+#define KALMAN_TAU_GIRO_S       1.0f    /* paso bajo del módulo del giro ("giro sostenido") */
+#define KALMAN_TAN_MAX          5.7f    /* tan(80°): tope del acoplamiento de Euler cerca de ±90° */
 
 /* Constantes internas del estimador (antes solo en actitud.c). */
 #define GIRO_CORTE_HZ           100.0f  /* paso bajo del giroscopio que usa el PID */
@@ -281,10 +299,15 @@ typedef enum { MODO_VUELO = 0, MODO_BANCO } modo_t;
 /* Failsafe por enlace (tabla 5.8). */
 #define CONTROL_VIGENTE_MS      300u    /* > 300 ms sin palancas: alabeo/cabeceo/guiñada a 0, potencia se mantiene */
 #define CONTROL_PERDIDO_MS      1000u   /* > 1 s o WS desconectado: FAILSAFE */
-#define FAILSAFE_RAMPA_S        2.0f    /* TODO(Baay): tiempo para bajar el acelerador hasta FAILSAFE_DESCENSO (ajustar en Fase 3) */
-#define FAILSAFE_DESCENSO       0.40f   /* TODO(Baay): acelerador de descenso; depende del peso real (Fase 3) */
-#define FAILSAFE_DURACION_S     8.0f    /* TODO(Baay): al terminar DESARMA (no hay sensor de "ya aterricé");
-                                           depende de la altura de vuelo y del empuje reales (Fase 3) */
+#define FAILSAFE_RAMPA_S        2.0f    /* tiempo para llevar el acelerador del valor al entrar al de descenso */
+/* El acelerador de DESCENSO y el FIN del failsafe ya no son constantes (auditoría R1, L6-03):
+ *  - descenso = factor (Kconfig DRON_FAILSAFE_FACTOR_PCT, 90 %) x acelerador de FLOTAR, que se
+ *    calcula de las curvas de empuje medidas y del peso (Kconfig DRON_PESO_G); con barómetro
+ *    se cierra el lazo de velocidad vertical (acelerómetro + barómetro; R3: también sin
+ *    barómetro) a DRON_FAILSAFE_BAJADA_CM_S cerca del suelo y _BAJADA_ALTA_CM_S en altura;
+ *  - solo se DESARMA con evidencia de estar en tierra (LiDAR, o la "sonda de suelo": con el
+ *    acelerador a 0.5 x flotar el acelerómetro sigue en 1 g). NUNCA por tiempo (R2F-01, R3F-01).
+ *  Ver main/armado.c (ajustes_armado_t) y main/Kconfig.projbuild. */
 
 /* ----------------------------------------------------- batería (5.8) */
 #define BATERIA_CELDAS          3

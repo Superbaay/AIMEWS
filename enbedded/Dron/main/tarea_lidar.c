@@ -37,37 +37,11 @@ static const char *TAG = "lidar";
 // Distancia (cm) de la lente a la parte más baja del dron (patas). Con el
 // dron apoyado en el suelo la distancia debe salir ~0: mídela y ponla aquí.
 #define OFFSET_MONTAJE_CM   0
-#define VENTANA_MEDIANA     5      // impar
 // Sin una medida válida en este tiempo, el dato filtrado deja de ser cierto.
 #define MEDIDA_VIEJA_US     300000
 
-typedef struct {
-    uint16_t muestras[VENTANA_MEDIANA];
-    int n, siguiente;  // búfer circular
-} mediana_t;
-
-static void mediana_agregar(mediana_t *m, uint16_t valor)
-{
-    m->muestras[m->siguiente] = valor;
-    m->siguiente = (m->siguiente + 1) % VENTANA_MEDIANA;
-    if (m->n < VENTANA_MEDIANA) m->n++;
-}
-
-// Ordena una copia por inserción (son 5 números).
-static uint16_t mediana_valor(const mediana_t *m)
-{
-    uint16_t orden[VENTANA_MEDIANA];
-    for (int i = 0; i < m->n; i++) {
-        uint16_t v = m->muestras[i];
-        int j = i;
-        while (j > 0 && orden[j - 1] > v) {
-            orden[j] = orden[j - 1];
-            j--;
-        }
-        orden[j] = v;
-    }
-    return orden[m->n / 2];
-}
+// Mediana de las últimas 5 medidas válidas: tfminiplus_mediana_* (componente tfminiplus,
+// función pura probada en la PC: test_pc/test_sensores.c).
 
 void tarea_lidar(void *arg)
 {
@@ -90,7 +64,8 @@ void tarea_lidar(void *arg)
     ESP_LOGI(TAG, "LiDAR listo: firmware %s, %lu baud%s, %u Hz", version, (unsigned long)tfminiplus_get_baud(lidar),
              tfminiplus_pins_swapped(lidar) ? " (TX/RX cruzados)" : "", FRECUENCIA_LIDAR_HZ);
 
-    mediana_t filtro = {0};
+    tfminiplus_mediana_t filtro;
+    tfminiplus_mediana_reiniciar(&filtro);
     estado_lidar_t e = {.listo = true};
     uint32_t invalidas_seg = 0;
     int64_t ultima_valida = 0, fin_segundo = esp_timer_get_time() + 1000000;
@@ -104,7 +79,7 @@ void tarea_lidar(void *arg)
             e.hz = 0;
         } else {
             if (m.valid) {
-                mediana_agregar(&filtro, m.dist_cm);
+                tfminiplus_mediana_agregar(&filtro, m.dist_cm);
                 ultima_valida = ahora;
             } else {
                 invalidas_seg++;
@@ -118,10 +93,11 @@ void tarea_lidar(void *arg)
 
         // Si hace rato que no hay medidas válidas, se olvida el filtro para no
         // publicar una distancia que ya no es cierta.
-        if (ahora - ultima_valida > MEDIDA_VIEJA_US) filtro.n = 0;
+        // (L7-04: se reinicia también el índice: la mediana usa solo medidas nuevas.)
+        if (ahora - ultima_valida > MEDIDA_VIEJA_US) tfminiplus_mediana_reiniciar(&filtro);
         e.valido = filtro.n > 0;
         if (e.valido) {
-            int cm = (int)mediana_valor(&filtro) - OFFSET_MONTAJE_CM;
+            int cm = (int)tfminiplus_mediana_valor(&filtro) - OFFSET_MONTAJE_CM;
             e.distancia_m = (cm < 0 ? 0 : cm) / 100.0f;
         }
 

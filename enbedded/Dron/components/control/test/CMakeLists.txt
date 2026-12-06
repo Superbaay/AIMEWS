@@ -12,6 +12,8 @@ set(pruebas_control
     prueba_pid
     prueba_actitud
     prueba_controlador
+    prueba_banco
+    prueba_geocerca
 )
 
 foreach(prueba IN LISTS pruebas_control)

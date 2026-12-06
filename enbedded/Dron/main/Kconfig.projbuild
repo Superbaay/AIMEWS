@@ -73,6 +73,95 @@ menu "Dron SAMATI v1 mejorado"
             Tiene prioridad sobre la tabla de empuje guardada en NVS y sobre el mapeo lineal.
             Nunca manda más pulso que el último medido de cada motor.
 
+    config DRON_PESO_G
+        int "Peso del dron listo para volar (g), para el failsafe"
+        range 200 5000
+        default 1144
+        help
+            Con las curvas de empuje (o la tabla) el firmware calcula el acelerador con el
+            que el dron FLOTA = peso / (4 x empuje común). El failsafe baja con un porcentaje
+            de ese valor. 1144 g = dron v1m pesado el 3-dic-2026 (curvas_empuje.h). Si
+            cambias la carga (batería, cámara), actualízalo.
+
+    config DRON_FAILSAFE_FACTOR_PCT
+        int "Failsafe: acelerador de descenso (% del de flotar)"
+        range 50 98
+        default 90
+        help
+            Sin barómetro el failsafe baja en lazo abierto con este % del acelerador de
+            flotar: 90 % da empuje/peso = 0.9 (unos 1 m/s2 hacia abajo). Con 0.40 fijo
+            (antes) el v1m caía con T/W = 0.47. Con barómetro esto es solo el punto de
+            partida: el lazo cerrado busca DRON_FAILSAFE_BAJADA_CM_S.
+
+    config DRON_FAILSAFE_BAJADA_CM_S
+        int "Failsafe: velocidad de bajada con barómetro (cm/s)"
+        range 20 200
+        default 50
+        help
+            Con el barómetro el failsafe cierra el lazo de velocidad vertical. 50 cm/s:
+            toca el suelo a menos de 1 m/s (simulado en test_pc/test_armado.c). Es la
+            velocidad cerca del suelo (por debajo de 15 m sobre el cero del barómetro o
+            con el LiDAR midiendo menos de 15 m).
+
+    config DRON_FAILSAFE_BAJADA_ALTA_CM_S
+        int "Failsafe: velocidad de bajada por encima de 15 m (cm/s)"
+        range 20 300
+        default 150
+        help
+            Desde 122 m (altura máxima legal) a 50 cm/s el descenso tardaría 4 min; a
+            150 cm/s hasta los 15 m y luego 50 cm/s tarda ~90 s (auditoría R2F-01).
+
+    config DRON_FAILSAFE_SUELO_CM
+        int "Failsafe: LiDAR por debajo de esto = en tierra (cm)"
+        range 5 100
+        default 20
+        help
+            Medido desde la parte más baja del dron (OFFSET_MONTAJE_CM en tarea_lidar.c).
+            Debe sostenerse 0.5 s.
+
+    config DRON_KALMAN_ACEL_TOL_MG
+        int "Kalman: desvío de |f| de 1 g que ya baja la confianza en el acelerómetro (mg)"
+        range 0 200
+        default 10
+        help
+            R6F-05. R efectiva = R * (1 + (desvío/esto)^2 + (giro/DRON_KALMAN_GIRO_REF)^2).
+            0 = sin adaptación por |f|. Se usa si en NVS no hay un ajuste de Kalman guardado.
+            Cómo medirlo con un registro de vuelo: ver PROTOCOLO.md ("Kalman adaptativo").
+
+    config DRON_KALMAN_GIRO_REF_DDPS
+        int "Kalman: giro sostenido que ya baja la confianza en el acelerómetro (décimas de °/s)"
+        range 0 500
+        default 20
+        help
+            R6F-05. 20 = 2.0 °/s (módulo del giro filtrado ~1 s). 0 = sin adaptación por giro.
+
+    config DRON_BANCO_ACELERADOR_MAX_PCT
+        int "Modo banco: acelerador máximo (%)"
+        range 0 100
+        default 40
+        help
+            En modo banco, si se cae el enlace, los motores se cortan al instante (no hay
+            descenso). Por eso el acelerador queda por debajo del de flotar (~84 % en el
+            v1m): el dron no puede despegar en modo banco.
+
+    config DRON_BATERIA_ATERRIZAR
+        bool "Batería crítica en vuelo -> failsafe de aterrizaje"
+        default y
+        help
+            Con menos de 3.3 V por celda durante 5 s seguidos (con medida de batería)
+            el dron entra en failsafe y aterriza. Por debajo de 3.5 V/celda durante 3 s
+            solo avisa (motivo y bateria_baja en la telemetría).
+
+    config DRON_CALIBRAR_MAX_S
+        int "calibrar_esc: tiempo máximo en «max» (s)"
+        range 5 30
+        default 15
+        help
+            Red de seguridad de calibrar_esc "max" (2000 us en los 4 ESC): tiempo de
+            sobra para conectar la batería y oír los pitidos. Sin medida de batería
+            (DRON_BATERIA_ADC=n) el firmware no puede comprobar que esté desconectada:
+            un tiempo corto limita el daño de un "max" con la batería puesta.
+
     config DRON_GIRO_ESPEJO
         bool "Hélices en patrón espejo (M1/M4 CCW, M2/M3 CW)"
         default n

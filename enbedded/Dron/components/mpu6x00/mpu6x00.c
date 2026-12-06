@@ -30,6 +30,7 @@ static const char *TAG = "mpu6x00";
 // que si en su lugar aparece otra cosa, el FIFO está corrido (ver mpu_fifo_read).
 #define FIFO_SAMPLE_BYTES 14
 #define FIFO_MAX_BYTES    512  // 6500 = 512 B, 6050 = 1024 B: usamos el menor
+#define MPU_CEROS_REVISAR 5    // lecturas seguidas con el FIFO vacío antes de comprobar FIFO_EN
 
 struct mpu_dev {
     i2c_master_bus_handle_t bus;
@@ -42,6 +43,7 @@ struct mpu_dev {
     float gyro_lsb;   // LSB por grado/s
     float bias[3];    // grados/s
     TaskHandle_t notify_task;
+    uint8_t ceros_seguidos;  // lecturas del FIFO con 0 bytes seguidas (FIFO apagado, L7-06)
 };
 
 // Timeout corto: si el bus (compartido) se cuelga, el driver lo reinicia a los
@@ -59,10 +61,36 @@ static esp_err_t rd(mpu_handle_t d, uint8_t reg, uint8_t *dst, size_t n) {
 
 static inline int16_t be16(const uint8_t *p) { return (int16_t)((p[0] << 8) | p[1]); }
 
+/* Escribe y RELEE (hasta 3 intentos): L7-01, una escritura de configuración perdida (bus
+ * compartido con el barómetro, candado ocupado) dejaba el sensor en ±250 °/s mientras el
+ * driver dividía como si fuera ±2000: giro 8 veces menor y mpu_init devolvía ESP_OK. */
+static esp_err_t wr_verificado(mpu_handle_t d, uint8_t reg, uint8_t val, uint8_t mascara) {
+    esp_err_t e = ESP_FAIL;
+    for (int intento = 0; intento < 3; intento++) {
+        uint8_t leido = 0;
+        e = wr(d, reg, val);
+        if (e == ESP_OK) e = rd(d, reg, &leido, 1);
+        if (e == ESP_OK && (leido & mascara) == (val & mascara)) return ESP_OK;
+        if (e == ESP_OK) e = ESP_ERR_INVALID_RESPONSE;   // escribió "bien" pero el registro no cambió
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    ESP_LOGE(TAG, "registro 0x%02X: no queda en 0x%02X (%s)", reg, val, esp_err_to_name(e));
+    return e;
+}
+
+/* WHO_AM_I conocidos (L7-11). Uno desconocido se acepta solo si además la configuración se
+ * relee bien (lo comprueba mpu_init); 0x00 y 0xFF son "nadie" o un bus roto. */
+static bool who_conocido(uint8_t who) {
+    return who == 0x68 || who == 0x70 || who == 0x71 || who == 0x72 || who == 0x73 || who == 0x98;
+}
+
 esp_err_t mpu_init(const mpu_config_t *cfg, mpu_handle_t *out) {
     ESP_RETURN_ON_FALSE(cfg->dlpf >= 1 && cfg->dlpf <= 6, ESP_ERR_INVALID_ARG, TAG, "dlpf 1..6");
     ESP_RETURN_ON_FALSE(cfg->rate_hz >= 4 && cfg->rate_hz <= 1000, ESP_ERR_INVALID_ARG, TAG,
                         "rate 4..1000");
+    // Las escalas indexan tablas de 4 entradas (L7-11).
+    ESP_RETURN_ON_FALSE((unsigned)cfg->accel_fs <= MPU_ACCEL_16G && (unsigned)cfg->gyro_fs <= MPU_GYRO_2000,
+                        ESP_ERR_INVALID_ARG, TAG, "escala fuera de rango");
     mpu_handle_t d = calloc(1, sizeof *d);
     ESP_RETURN_ON_FALSE(d, ESP_ERR_NO_MEM, TAG, "sin memoria");
     d->cfg = *cfg;
@@ -93,17 +121,30 @@ esp_err_t mpu_init(const mpu_config_t *cfg, mpu_handle_t *out) {
 
     ESP_GOTO_ON_ERROR(rd(d, R_WHO_AM_I, &d->who, 1), fail, TAG, "sin respuesta en 0x%02X",
                       cfg->addr);
+    ESP_GOTO_ON_FALSE(d->who != 0x00 && d->who != 0xFF, ESP_ERR_NOT_FOUND, fail, TAG,
+                      "WHO_AM_I=0x%02X: no es una IMU (o el bus está roto)", d->who);
+    if (!who_conocido(d->who)) {
+        ESP_LOGW(TAG, "WHO_AM_I=0x%02X desconocido: se acepta solo si la configuración se relee bien", d->who);
+    }
     d->is_6050 = (d->who == 0x68);
 
     ESP_GOTO_ON_ERROR(wr(d, R_PWR_MGMT_1, 0x80), fail, TAG, "reset");
     vTaskDelay(pdMS_TO_TICKS(100));
-    wr(d, R_PWR_MGMT_1, 0x01);                       // despertar, reloj PLL del giro X
-    wr(d, R_CONFIG, cfg->dlpf);                      // DLPF -> base 1 kHz
-    wr(d, R_SMPLRT_DIV, (uint8_t)(1000 / cfg->rate_hz - 1));
-    wr(d, R_GYRO_CONFIG, (uint8_t)(cfg->gyro_fs << 3));
-    wr(d, R_ACCEL_CONFIG, (uint8_t)(cfg->accel_fs << 3));
-    if (!d->is_6050) wr(d, R_ACCEL_CONFIG2, cfg->dlpf);  // filtro del accel del 6500
-    wr(d, R_INT_ENABLE, 0x00);
+    // Cada registro se escribe y se RELEE; si alguno no queda, mpu_init falla y main.c
+    // reintenta (antes devolvía ESP_OK con el sensor mal configurado, L7-01).
+    // PWR_MGMT_1: despertar (SLEEP = 0), reloj PLL del giro X. Máscara sin el bit de reset.
+    ESP_GOTO_ON_ERROR(wr_verificado(d, R_PWR_MGMT_1, 0x01, 0x6F), fail, TAG, "PWR_MGMT_1");
+    ESP_GOTO_ON_ERROR(wr_verificado(d, R_CONFIG, cfg->dlpf, 0x07), fail, TAG, "CONFIG (DLPF)");
+    ESP_GOTO_ON_ERROR(wr_verificado(d, R_SMPLRT_DIV, (uint8_t)(1000 / cfg->rate_hz - 1), 0xFF), fail, TAG,
+                      "SMPLRT_DIV");
+    ESP_GOTO_ON_ERROR(wr_verificado(d, R_GYRO_CONFIG, (uint8_t)(cfg->gyro_fs << 3), 0x18), fail, TAG,
+                      "GYRO_CONFIG");
+    ESP_GOTO_ON_ERROR(wr_verificado(d, R_ACCEL_CONFIG, (uint8_t)(cfg->accel_fs << 3), 0x18), fail, TAG,
+                      "ACCEL_CONFIG");
+    if (!d->is_6050) {
+        ESP_GOTO_ON_ERROR(wr(d, R_ACCEL_CONFIG2, cfg->dlpf), fail, TAG, "ACCEL_CONFIG2");  // filtro del accel del 6500
+    }
+    ESP_GOTO_ON_ERROR(wr(d, R_INT_ENABLE, 0x00), fail, TAG, "INT_ENABLE");
     vTaskDelay(pdMS_TO_TICKS(20));                   // dejar que el PLL se estabilice
 
     static const float accel_lsb[] = {16384.f, 8192.f, 4096.f, 2048.f};
@@ -207,9 +248,24 @@ uint32_t mpu_wait_sample(TickType_t timeout) { return ulTaskNotifyTake(pdTRUE, t
 /* ---------------- FIFO ---------------- */
 
 esp_err_t mpu_fifo_reset(mpu_handle_t d) {
-    ESP_RETURN_ON_ERROR(wr(d, R_USER_CTRL, 0x04), TAG, "fifo_reset");  // FIFO_RESET
-    vTaskDelay(pdMS_TO_TICKS(1));
-    return wr(d, R_USER_CTRL, 0x40);                                   // FIFO_EN
+    // L7-06: si FIFO_RESET sale bien y FIFO_EN falla, el FIFO queda APAGADO (count = 0
+    // para siempre). Se reintenta y se comprueba releyendo USER_CTRL.
+    esp_err_t e = ESP_FAIL;
+    for (int intento = 0; intento < 3; intento++) {
+        uint8_t user = 0;
+        e = wr(d, R_USER_CTRL, 0x04);                                  // FIFO_RESET
+        if (e == ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+            e = wr(d, R_USER_CTRL, 0x40);                              // FIFO_EN
+        }
+        if (e == ESP_OK) e = rd(d, R_USER_CTRL, &user, 1);
+        if (e == ESP_OK && (user & 0x40)) {
+            d->ceros_seguidos = 0;
+            return ESP_OK;
+        }
+        if (e == ESP_OK) e = ESP_ERR_INVALID_STATE;
+    }
+    return e;
 }
 
 esp_err_t mpu_fifo_start(mpu_handle_t d) {
@@ -224,6 +280,21 @@ int mpu_fifo_read(mpu_handle_t d, mpu_raw_t *out, int max) {
     // compartido): un FIFO lleno ya indica desbordamiento.
     if (rd(d, R_FIFO_COUNT_H, c, 2) != ESP_OK) return 0;
     int bytes = ((c[0] & 0x1F) << 8) | c[1];
+    if (bytes == 0) {
+        // A 1 kHz el FIFO nunca está vacío varias lecturas seguidas: si pasa, se mira si
+        // quedó apagado (reinicio a medias) y se rehabilita (L7-06).
+        if (++d->ceros_seguidos >= MPU_CEROS_REVISAR) {
+            d->ceros_seguidos = 0;
+            uint8_t user = 0, fifo_en = 0;
+            if (rd(d, R_USER_CTRL, &user, 1) == ESP_OK && rd(d, R_FIFO_EN, &fifo_en, 1) == ESP_OK &&
+                (!(user & 0x40) || fifo_en != 0xF8)) {
+                mpu_fifo_start(d);
+                return -1;
+            }
+        }
+        return 0;
+    }
+    d->ceros_seguidos = 0;
     if (bytes >= FIFO_MAX_BYTES) {  // lleno: pudo desbordar y los datos estarían desalineados
         mpu_fifo_reset(d);
         return -1;

@@ -27,6 +27,10 @@
 #include <stdbool.h>
 #include "driver/ledc.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "nucleos.h"
 #include "pines.h"
 
 static const char *TAG = "esc";
@@ -43,6 +47,11 @@ static const ledc_channel_t canales[NUM_MOTORES] = {LEDC_CHANNEL_0, LEDC_CHANNEL
 static uint32_t frecuencia_hz;
 static bool iniciado;
 static uint16_t ultimo_us[NUM_MOTORES];   /* para no reescribir un canal que no cambió */
+
+/* Vigía: el escritor (núcleo 1) sube "latido" en cada llamada; el vigía (núcleo 0) lo mira. */
+static volatile uint32_t latido;
+static volatile bool girando;            /* algún canal por encima de 1000 us */
+static volatile bool vigia_cortado;
 
 /* REGLA: un solo escritor. ledc_set_duty + ledc_update_duty NO son seguras si dos
  * tareas tocan el mismo canal a la vez (lo dice la documentación de ESP-IDF).
@@ -125,9 +134,21 @@ esp_err_t esc_iniciar(uint32_t hz)
     return ESP_OK;
 }
 
+static void cortar_salidas(void);
+
 void esc_escribir(const uint16_t us[NUM_MOTORES])
 {
-    if (!iniciado) return;   /* sin LEDC no hay nada que escribir (y los pines quedan en bajo) */
+    latido++;
+    if (!iniciado) return;   /* sin LEDC: nada que escribir */
+    if (vigia_cortado) {
+        /* R2F-08: cortado por el vigía. No basta con no escribir: si este núcleo se paró
+         * DENTRO de un esc_escribir anterior (entre la comprobación y ledc_update_duty), al
+         * reanudarse reactiva el canal. Se vuelve a cortar en cada llamada (ledc_stop es
+         * idempotente) y el vigía sigue cortando cada 5 ms. */
+        cortar_salidas();
+        girando = false;
+        return;
+    }
     for (int i = 0; i < NUM_MOTORES; i++) {
         uint16_t v = recortar(us[i]);
         if (v == ultimo_us[i]) continue;   /* el LEDC ya repite este ancho solo */
@@ -140,6 +161,9 @@ void esc_escribir(const uint16_t us[NUM_MOTORES])
             ultimo_us[i] = v;   /* si fallara, se reintenta en el siguiente ms */
         }
     }
+    bool alguno = false;
+    for (int i = 0; i < NUM_MOTORES; i++) alguno = alguno || ultimo_us[i] > ESC_US_PARADO;
+    girando = alguno;
 }
 
 void esc_parar_todos(void)
@@ -147,4 +171,65 @@ void esc_parar_todos(void)
     static const uint16_t parado[NUM_MOTORES] = {ESC_US_PARADO, ESC_US_PARADO, ESC_US_PARADO,
                                                  ESC_US_PARADO};
     esc_escribir(parado);
+}
+
+/* ------------------------------------------------------------------ vigía */
+
+#define VIGIA_PERIODO_MS 5
+
+static uint32_t vigia_limite_ms;
+
+static void cortar_salidas(void)
+{
+    /* Pin en bajo y sin pulsos: un ESC sin señal para el motor (pierde el "armado"). */
+    for (int i = 0; i < NUM_MOTORES; i++) ledc_stop(ESC_MODO, canales[i], 0);
+}
+
+static void tarea_vigia(void *arg)
+{
+    (void)arg;
+    uint32_t visto = latido;
+    int64_t t_cambio = esp_timer_get_time(), t_vuelta = t_cambio;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(VIGIA_PERIODO_MS));
+        int64_t ahora = esp_timer_get_time();
+        /* Si el propio vigía estuvo parado (p. ej. la flash congela los DOS núcleos al
+         * guardar en NVS), no sabe nada de ese rato: se vuelve a empezar la cuenta. */
+        if (ahora - t_vuelta > (int64_t)vigia_limite_ms * 500) t_cambio = ahora;
+        t_vuelta = ahora;
+        uint32_t l = latido;
+        if (l != visto || !girando) {
+            visto = l;
+            t_cambio = ahora;
+            continue;
+        }
+        if (ahora - t_cambio > (int64_t)vigia_limite_ms * 1000) {
+            vigia_cortado = true;     /* primero la bandera: esc_escribir deja de escribir */
+            cortar_salidas();
+            ESP_LOGE(TAG, "VIGÍA: la tarea de vuelo no escribe los ESC hace %lu ms con un motor girando: "
+                          "salidas cortadas hasta reiniciar", (unsigned long)vigia_limite_ms);
+            /* R2F-08: el vigía NO se borra: sigue cortando cada 5 ms hasta reiniciar, por si
+             * una escritura del núcleo 1 que se quedó a medias reactiva algún canal. */
+            for (;;) {
+                vTaskDelay(pdMS_TO_TICKS(VIGIA_PERIODO_MS));
+                cortar_salidas();
+            }
+        }
+    }
+}
+
+esp_err_t esc_vigia_iniciar(uint32_t limite_ms)
+{
+    if (!iniciado) return ESP_OK;   /* sin LEDC (o DRON_SIN_SALIDAS) no hay nada que vigilar */
+    vigia_limite_ms = limite_ms < 20u ? 20u : limite_ms;
+    /* Prioridad alta en el núcleo 0 (por encima de la red y del barómetro): casi no usa
+     * CPU (despierta cada 5 ms, lee dos variables). */
+    BaseType_t ok = xTaskCreatePinnedToCore(tarea_vigia, "vigia_esc", 2560, NULL, PRIORIDAD_BAROMETRO + 1, NULL,
+                                            NUCLEO_SISTEMA);
+    return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+bool esc_vigia_disparado(void)
+{
+    return vigia_cortado;
 }

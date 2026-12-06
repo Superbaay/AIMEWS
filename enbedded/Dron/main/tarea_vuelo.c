@@ -43,6 +43,10 @@
 #include "mezclador.h"
 #include "curvas_empuje.h"
 #include "mpu6x00.h"
+#include "banco.h"
+#include "geocerca.h"
+#include "sensores.h"
+#include "sdkconfig.h"
 #include "vuelo_estado.h"
 
 static const char *TAG = "vuelo";
@@ -65,11 +69,9 @@ static const char *TAG = "vuelo";
 #define INTENTOS_I2C_CALIBRAR 5     /* fallos de I2C seguidos antes de declarar la IMU en falla */
 
 /* ---- Banco ----
- * calibrar_esc "max" deja 2000 us en los 4 ESC hasta que el panel mande "min". Es
- * guiado (nunca automático), pero si el panel se cuelga en ese paso no queremos
- * 2000 us para siempre: red de seguridad de 30 s (tiempo de sobra para conectar
- * la batería y oír los pitidos). No forma parte del procedimiento del ESC. */
-#define CALIBRAR_MAX_US_TIEMPO (30 * 1000000LL)
+ * La lógica de probar_motor y calibrar_esc vive en components/control/banco.c (C puro,
+ * probada en la PC). calibrar_esc "max" tiene una red de seguridad de
+ * CONFIG_DRON_CALIBRAR_MAX_S (Kconfig, 15 s por defecto) por si el panel se cuelga. */
 
 /* ---- Perro guardián ----
  * Con motores activos (ARMADO/FAILSAFE) la regla es la del contrato: > 20 ms sin
@@ -79,10 +81,15 @@ static const char *TAG = "vuelo";
  * puede desbordarse. Ahí no hay nada girando que proteger, así que un atraso solo
  * se cuenta, y la IMU se da por muerta si pasa IMU_MUERTA_DESARMADO_MS sin
  * muestras (un congelamiento de flash dura mucho menos que eso). Así una OTA o un
- * guardado no dejan el dron en ERROR hasta reiniciar. */
+ * guardado no dejan el dron en ERROR hasta reiniciar.
+ * Además hay un VIGÍA fuera de esta tarea (esc_pwm.c, núcleo 0): si esta tarea deja
+ * de escribir los ESC con algún motor girando, corta las salidas (L6-13). */
 #define IMU_MUERTA_DESARMADO_MS 500
+#define VIGIA_ESC_MS            100     /* sin escribir los ESC con un motor girando -> corte */
+#define CADA_MS_SENSORES        10      /* barómetro/LiDAR para el failsafe: 100 Hz sobra (publican a 10/100 Hz) */
+#define BARO_TRABADO_MS         1000u   /* misma lectura exacta este tiempo: barómetro trabado (R6, armar) */
 
-static const orientacion_imu_t ORIENTACION = ORIENTACION_IMU_GY521_ARRIBA;
+static const orientacion_imu_t ORIENTACION = ORIENTACION_IMU_SAMATI_V1M;   /* calibrado 3-dic (antes GY521_ARRIBA) */
 
 /* Todo el estado del lazo en un struct static: no gasta pila y se ve junto. */
 typedef struct {
@@ -95,6 +102,7 @@ typedef struct {
     tabla_empuje_t tabla;
     tabla_empuje_t tabla_pendiente;     /* llegó armado: se aplica al desarmar */
     bool hay_tabla_pendiente;
+    fuente_empuje_t fuente_empuje;      /* qué linealización se usa DE VERDAD (L6-14) */
 
     actitud_t kalman;                   /* última estimación (la usa el PID y el armado) */
     float acelerador;                   /* 0..1 integrado desde la palanca */
@@ -103,13 +111,33 @@ typedef struct {
     bool lazo_atrasado;
     estado_vuelo_t estado_lazo_previo;  /* para reiniciar el PID al cambiar de estado */
 
-    /* banco */
-    int banco_motor;                    /* -1 = ninguno; 0..3 = M1..M4 */
-    uint16_t banco_us;
-    int64_t banco_hasta_us;
-    bool calibrando;
-    uint16_t calibrar_us;
-    int64_t calibrar_hasta_us;
+    /* banco (components/control/banco.c) */
+    banco_t banco;
+    uint32_t banco_cambios_visto;
+
+    /* sensores para el failsafe (copiados cada CADA_MS_SENSORES) */
+    uint32_t cuenta_sensores;
+    bool baro_valido, lidar_valido;
+    float altura_m, suelo_m;
+    bool gps_fix;
+    double gps_lat, gps_lon;
+    float gps_alt_m;
+
+    /* geocerca de misión (CMD_GEOCERCA del enlace; components/control/geocerca.c) */
+    geocerca_t geo;
+    geocerca_monitor_t geo_mon;
+    bool geo_vigilando;
+    const char *geo_motivo;             /* NULL = dentro; si no, va al armado -> FAILSAFE */
+    bool geo_fin_pendiente;             /* fin/abortar llegó en vuelo: se quita al desarmar (R2F-07) */
+    float alt_ref_baro_m, alt_ref_gps_m; /* al armar (despegue); NaN = sin dato (R2F-03) */
+
+    /* IMU para el armado: contacto con el suelo (R2F-01/06) */
+    bool acel_valida;
+    float acel_g, giro_dps;   /* acel_g: vertical (R4F-01); giro_dps: |giro| filtrado por eje */
+    float giro_f[3];
+    bool baro_tomando_cero;             /* cero_altura en curso: no se arma (R3F-12) */
+    float baro_previo;                  /* R6: última altura leída, para ver si el baro está trabado */
+    uint32_t baro_igual_ms;             /* R6: ms con la misma lectura exacta */
 
     /* lectura del IMU */
     int temp_ref;
@@ -169,8 +197,16 @@ static void sincronizar_armado(bool forzar)
     v.cambios++;
 }
 
+/* Lo mismo para el banco: su motivo pasa al panel cuando cambia. */
+static void sincronizar_banco(void)
+{
+    if (v.banco.cambios == v.banco_cambios_visto) return;
+    v.banco_cambios_visto = v.banco.cambios;
+    motivo_tarea(v.banco.motivo);
+}
+
 /* Rampa de motores (Kconfig DRON_RAMPA_MOTOR_MS): paso máximo por ciclo de 1 ms para cubrir
- * 1000 us (de 1000 a 2000) en ese tiempo. 0 = sin límite. */
+ * 1000 us (de 1000 a 2000) en ese tiempo. 0 = sin límite (en vuelo; el banco siempre tiene rampa). */
 #if CONFIG_DRON_RAMPA_MOTOR_MS > 0
 #define RAMPA_PASO_US ((uint16_t)((1000 + CONFIG_DRON_RAMPA_MOTOR_MS - 1) / CONFIG_DRON_RAMPA_MOTOR_MS))
 #else
@@ -178,79 +214,93 @@ static void sincronizar_armado(bool forzar)
 #endif
 static uint16_t rampa_us[NUM_MOTORES] = { ESC_US_PARADO, ESC_US_PARADO, ESC_US_PARADO, ESC_US_PARADO };
 
-/* ------------------------------------------------------------------- banco */
-
-static bool banco_activo(void)
-{
-    return v.calibrando || v.banco_motor >= 0;
-}
-
-static void cancelar_banco(const char *motivo)
-{
-    bool habia = banco_activo();
-    v.calibrando = false;
-    v.banco_motor = -1;
-    if (habia && motivo) motivo_tarea(motivo);
-}
-
-/* Pulsos de banco (con el dron DESARMADO). Devuelve true si algún motor no está en 1000. */
-static bool salida_banco(uint16_t us[NUM_MOTORES], int64_t ahora_us)
-{
-    for (int i = 0; i < NUM_MOTORES; i++) us[i] = ESC_US_PARADO;
-    if (v.calibrando) {
-        if (ahora_us > v.calibrar_hasta_us) {
-            cancelar_banco("calibrar_esc: tiempo agotado");
-            return false;
-        }
-        for (int i = 0; i < NUM_MOTORES; i++) us[i] = v.calibrar_us;
-        return v.calibrar_us != ESC_US_PARADO;
-    }
-    if (v.banco_motor >= 0) {
-        if (ahora_us > v.banco_hasta_us) {
-            /* Se apaga solo: si el panel deja de repetir el comando, el motor para. */
-            cancelar_banco("probar_motor: fin (3 s)");
-            return false;
-        }
-        us[v.banco_motor] = v.banco_us;
-        return v.banco_us != ESC_US_PARADO;
-    }
-    return false;
-}
-
-static bool banco_permitido(const char *accion)
-{
-    if (v.arm.modo != MODO_BANCO || v.arm.estado != VUELO_DESARMADO) {
-        char m[48];
-        snprintf(m, sizeof(m), "%s: solo banco y desarmado", accion);
-        motivo_tarea(m);
-        return false;
-    }
-    if (!v.enlace.enlace_autorizado) {
-        motivo_tarea("banco: sin enlace");
-        return false;
-    }
-    return true;
-}
-
 /* ---------------------------------------------------------------- comandos */
-
-/* Por debajo de esto en el divisor "no hay batería conectada" (solo USB, pruebas
- * 7.1): el pin lee ~0 V. Una 3S, aun agotada (3 x 3.0 V = 9 V), está muy por
- * encima; 5 V deja margen al ruido del ADC sin confundir nunca una 3S real. */
-#define BATERIA_V_PRESENTE 5.0f
-
-static bool bateria_conectada(void)
-{
-    return v.enlace.v_bateria > BATERIA_V_PRESENTE;
-}
 
 static float v_celda(void)
 {
     /* Sin batería (o sin medida) se dice "sin medida" (-1) y no 0 V por celda: si
      * no, armado.c rechazaría "bateria baja" en las pruebas con solo USB (7.1-c/d),
      * donde los motores ni siquiera tienen energía. */
-    if (v.enlace.v_bateria < 0.0f || !bateria_conectada()) return -1.0f;
+    if (v.enlace.v_bateria < 0.0f || !(v.enlace.v_bateria > BANCO_BATERIA_V_PRESENTE)) return -1.0f;
     return v.enlace.v_bateria / (float)BATERIA_CELDAS;
+}
+
+/* Barómetro y LiDAR (núcleo 0) para el failsafe: solo datos frescos (las tareas ponen
+ * listo/valido = false si su dato envejece). */
+static void leer_sensores(void)
+{
+    if (v.cuenta_sensores++ % CADA_MS_SENSORES != 0) return;
+    estado_sensores_t s;
+    sensores_leer(&s);
+    v.baro_valido = s.con_baro && s.baro.listo && isfinite(s.baro.altura_m);
+    v.baro_tomando_cero = s.con_baro && s.baro.tomando_cero;
+    /* R6: la media de ~9 lecturas de 24 bits nunca se repite exacta (R3F-03): si se repite
+     * BARO_TRABADO_MS seguidos, no se cuenta como sano para armar. */
+    if (v.baro_valido && s.baro.altura_m == v.baro_previo) {
+        if (v.baro_igual_ms < 0xFFFF0000u) v.baro_igual_ms += CADA_MS_SENSORES;
+    } else {
+        v.baro_igual_ms = 0;
+        v.baro_previo = v.baro_valido ? s.baro.altura_m : NAN;
+    }
+    v.altura_m = s.baro.altura_m;
+    v.lidar_valido = s.con_lidar && s.lidar.listo && s.lidar.valido && isfinite(s.lidar.distancia_m);
+    v.suelo_m = s.lidar.distancia_m;
+    v.gps_fix = s.con_gps && s.gps.listo && s.gps.fix;
+    v.gps_lat = s.gps.latitud;
+    v.gps_lon = s.gps.longitud;
+    v.gps_alt_m = s.gps.altitud_m;
+    if (v.geo_vigilando) {
+        geocerca_entrada_t ge = {
+            .fix = v.gps_fix, .lat = v.gps_lat, .lon = v.gps_lon, .alt_gps_m = v.gps_alt_m,
+            .baro_valido = v.baro_valido, .altura_baro_m = v.altura_m,
+        };
+        geocerca_resultado_t r = geocerca_monitor_paso(&v.geo_mon, &ge, CADA_MS_SENSORES * LAZO_DT_S);
+        v.geo_motivo = r == GEOCERCA_OK ? NULL : geocerca_texto(r);
+    }
+}
+
+/* Vigilar la geocerca solo con motores activos en MODO_VUELO y misión activa (R2F-02/03):
+ *   - centro = home DEL PLAN; altura = sobre el despegue (barómetro/GPS guardados al armar);
+ *   - la misión NO se olvida al desarmar en tierra: sigue hasta que el enlace la termine o
+ *     la aborte (CMD_GEOCERCA activa = false). Si eso llega en vuelo, se aplica al desarmar
+ *     (R2F-07: nadie quita la geocerca a un dron en el aire). */
+static void actualizar_geocerca(bool activos)
+{
+    bool vigilar = activos && v.arm.modo == MODO_VUELO && v.geo.activa;
+    if (vigilar && !v.geo_vigilando) {
+        geocerca_monitor_iniciar(&v.geo_mon, &v.geo, v.alt_ref_baro_m, v.alt_ref_gps_m);
+        v.geo_motivo = NULL;
+        v.geo_vigilando = true;
+    } else if (!vigilar && v.geo_vigilando) {
+        v.geo_vigilando = false;
+        v.geo_motivo = NULL;
+    }
+    if (!activos && v.geo_fin_pendiente) {
+        v.geo_fin_pendiente = false;
+        v.geo.activa = false;
+        motivo_tarea("geocerca desactivada (mision terminada)");
+    }
+}
+
+/* Referencias del despegue (R2F-03): se guardan en cada armado nuevo. */
+static void guardar_referencias_despegue(void)
+{
+    v.alt_ref_baro_m = v.baro_valido ? v.altura_m : NAN;
+    v.alt_ref_gps_m = v.gps_fix ? v.gps_alt_m : NAN;
+}
+
+/* Con una misión activa en MODO_VUELO solo se arma con fix y dentro del radio del home del
+ * plan (R2F-03). NULL = se puede. */
+static const char *rechazo_geocerca_al_armar(char *texto, size_t tam)
+{
+    if (!v.geo.activa || v.arm.modo != MODO_VUELO || armado_motores_activos(&v.arm)) return NULL;
+    if (!v.gps_fix || !geocerca_coordenada_valida(v.gps_lat, v.gps_lon)) return "armar: mision sin fix GPS";
+    float d = geocerca_distancia_m(v.geo.home.lat, v.geo.home.lon, v.gps_lat, v.gps_lon);
+    if (d > v.geo.radio_m) {
+        snprintf(texto, tam, "armar: a %.0f m del home (max %.0f)", (double)d, (double)v.geo.radio_m);
+        return texto;
+    }
+    return NULL;
 }
 
 static void llenar_entradas(entradas_armado_t *e)
@@ -267,6 +317,55 @@ static void llenar_entradas(entradas_armado_t *e)
     e->enlace_autorizado = v.enlace.enlace_autorizado;
     e->ms_sin_control = v.enlace.ms_sin_control;
     e->v_celda = v_celda();
+    e->baro_valido = v.baro_valido;
+    e->altura_m = v.altura_m;
+    e->lidar_valido = v.lidar_valido;
+    e->suelo_m = v.suelo_m;
+    e->geocerca_motivo = v.geo_motivo;
+    e->acel_valida = v.acel_valida;
+    e->acel_g = v.acel_g;
+    e->giro_dps = v.giro_dps;
+}
+
+static banco_entradas_t entradas_banco(void)
+{
+    return (banco_entradas_t){
+        .permitido = v.arm.modo == MODO_BANCO && v.arm.estado == VUELO_DESARMADO && v.enlace.enlace_autorizado,
+        .imu_lista = v.imu_lista && !v.imu_falla,
+        .alabeo = v.kalman.alabeo,
+        .cabeceo = v.kalman.cabeceo,
+        .v_bateria = v.enlace.v_bateria,
+    };
+}
+
+/* Acelerador de FLOTAR para el failsafe (L6-03): peso (Kconfig) / empuje común de la
+ * linealización que se usa de verdad. Sin curvas ni tabla no se sabe (-1): el failsafe usa
+ * el acelerador que llevaba el piloto. Solo se llama desarmado. */
+static void configurar_armado(void)
+{
+    float comun = mezclador_curvas_comun_g();
+    if (comun > 0.0f) {
+        v.fuente_empuje = FUENTE_EMPUJE_CURVAS;
+    } else if (v.tabla.valida) {
+        comun = tabla_empuje_comun_g(&v.tabla);
+        v.fuente_empuje = FUENTE_EMPUJE_TABLA;
+    } else {
+        v.fuente_empuje = FUENTE_EMPUJE_LINEAL;
+    }
+    ajustes_armado_t c;
+    armado_ajustes_defecto(&c);
+    c.acelerador_flotar = armado_flotar_estimado((float)CONFIG_DRON_PESO_G, comun);
+    c.failsafe_factor = (float)CONFIG_DRON_FAILSAFE_FACTOR_PCT / 100.0f;
+    c.failsafe_vel_bajada = (float)CONFIG_DRON_FAILSAFE_BAJADA_CM_S / 100.0f;
+    c.failsafe_vel_bajada_alta = (float)CONFIG_DRON_FAILSAFE_BAJADA_ALTA_CM_S / 100.0f;
+    c.suelo_lidar_m = (float)CONFIG_DRON_FAILSAFE_SUELO_CM / 100.0f;
+    c.banco_acelerador_max = (float)CONFIG_DRON_BANCO_ACELERADOR_MAX_PCT / 100.0f;
+#if CONFIG_DRON_BATERIA_ATERRIZAR
+    c.bateria_aterrizar = true;
+#else
+    c.bateria_aterrizar = false;
+#endif
+    armado_configurar(&v.arm, &c);
 }
 
 static void aplicar_tabla(const tabla_empuje_t *t)
@@ -275,30 +374,59 @@ static void aplicar_tabla(const tabla_empuje_t *t)
     /* Una tabla mal medida (no creciente) haría que más señal diera menos empuje:
      * el mezclador la ignora y usa el mapeo lineal. */
     v.tabla.valida = t->valida && tabla_empuje_es_valida(t);
+    configurar_armado();
+}
+
+/* R6: barómetro presente, con dato fresco y que no está trabado. */
+static bool baro_sano(void)
+{
+    return v.baro_valido && v.baro_igual_ms < BARO_TRABADO_MS;
 }
 
 static void atender_comando(const comando_vuelo_t *c, const entradas_armado_t *e, int64_t ahora_us)
 {
+    banco_entradas_t eb = entradas_banco();
     switch (c->tipo) {
     case CMD_ARMAR:
-        if (banco_activo()) {
+        if (banco_activo(&v.banco)) {
             motivo_tarea("armar: termina la prueba de banco");
             break;
         }
-        if (armado_pedir_armar(&v.arm, e)) {
+        /* L6-01: solo un armado NUEVO reinicia el acelerador y el PID. Un "armar" con el
+         * dron ya armado (doble clic, segundo panel, reenvío) no toca nada. */
+        if (v.baro_tomando_cero && !armado_motores_activos(&v.arm)) {
+            motivo_tarea("armar: barometro tomando el cero");   /* R3F-12 */
+            break;
+        }
+        /* R6 (R6F-01..04): sin barómetro sano la altura no es observable y el failsafe no puede
+         * garantizar ni bajar suave ni no subir: en MODO_VUELO no se arma (en banco sí). */
+        if (v.arm.modo == MODO_VUELO && !armado_motores_activos(&v.arm) && !baro_sano()) {
+            motivo_tarea("armar: sin barometro (modo vuelo)");
+            break;
+        }
+        {
+            char texto[48];
+            const char *rechazo = rechazo_geocerca_al_armar(texto, sizeof(texto));
+            if (rechazo) {
+                motivo_tarea(rechazo);
+                break;
+            }
+        }
+        if (armado_pedir_armar(&v.arm, e) == ARMAR_NUEVO) {
             v.acelerador = 0.0f;
             controlador_reset(&v.ctl);   /* sin integrales viejas al arrancar */
+            guardar_referencias_despegue();
         }
         sincronizar_armado(true);
         break;
     case CMD_DESARMAR:
-        cancelar_banco(NULL);
+        banco_parar(&v.banco, NULL);
         armado_desarmar(&v.arm, "desarmar");
         sincronizar_armado(true);
         break;
     case CMD_PARO:
         /* Corte inmediato, sin rampa y sin esperar al final del paso. */
-        cancelar_banco(NULL);
+        banco_parar(&v.banco, NULL);
         armado_paro(&v.arm);
         esc_parar_todos();
         for (int i = 0; i < NUM_MOTORES; i++) v.motores_us[i] = ESC_US_PARADO;
@@ -306,13 +434,13 @@ static void atender_comando(const comando_vuelo_t *c, const entradas_armado_t *e
         break;
     case CMD_MODO:
         if (armado_pedir_modo(&v.arm, c->dato.modo) && c->dato.modo != MODO_BANCO) {
-            cancelar_banco(NULL);
+            banco_parar(&v.banco, NULL);
         }
         sincronizar_armado(true);
         break;
     case CMD_PID:
         /* Se acepta armado (para ajustar en el banco). fijar_ganancias no borra la
-         * integral: un cambio de ki no da saltos. El enlace ya validó los rangos. */
+         * integral (salvo ki = 0, que la quita). El enlace ya validó los rangos. */
         controlador_fijar_ganancias(&v.ctl, c->dato.pid);
         break;
     case CMD_EMPUJE:
@@ -324,53 +452,56 @@ static void atender_comando(const comando_vuelo_t *c, const entradas_armado_t *e
             motivo_tarea("tabla de empuje: se aplica al desarmar");
         } else {
             aplicar_tabla(&c->dato.tabla);
-            motivo_tarea(v.tabla.valida ? "tabla de empuje aplicada" : "tabla de empuje no valida");
+            /* L6-14: con las curvas medidas activas (Kconfig) la tabla se guarda pero NO se usa. */
+            if (v.fuente_empuje == FUENTE_EMPUJE_CURVAS) {
+                motivo_tarea(v.tabla.valida ? "tabla guardada; no se usa: curvas activas" : "tabla de empuje no valida");
+            } else {
+                motivo_tarea(v.tabla.valida ? "tabla de empuje aplicada" : "tabla de empuje no valida");
+            }
         }
         break;
-    case CMD_PROBAR_MOTOR: {
-        if (!banco_permitido("probar_motor")) break;
-        if (v.calibrando) {
-            motivo_tarea("probar_motor: calibrando ESC");
+    case CMD_PROBAR_MOTOR:
+        banco_probar_motor(&v.banco, &eb, c->dato.motor.indice, c->dato.motor.us, ahora_us);
+        sincronizar_banco();
+        break;
+    case CMD_CALIBRAR_ESC:
+        banco_calibrar(&v.banco, &eb, (banco_cal_t)c->dato.calibrar, ahora_us);
+        sincronizar_banco();
+        break;
+    case CMD_GEOCERCA: {
+        const geocerca_t *g = &c->dato.geocerca;
+        bool activos = armado_motores_activos(&v.arm);
+        if (!g->activa) {
+            if (!v.geo.activa) {
+                motivo_tarea("geocerca desactivada");
+            } else if (activos) {
+                /* R2F-07: en el aire no se quita: se quita al desarmar (tras aterrizar). */
+                v.geo_fin_pendiente = true;
+                motivo_tarea("geocerca: se quita al aterrizar");
+            } else {
+                v.geo.activa = false;
+                v.geo_fin_pendiente = false;
+                motivo_tarea("geocerca desactivada");
+            }
             break;
         }
-        if (c->dato.motor.indice >= NUM_MOTORES) {
-            motivo_tarea("probar_motor: motor 1..4");
+        if (!geocerca_parametros_validos(g->radio_m, g->altura_max_m) ||
+            !geocerca_coordenada_valida(g->home.lat, g->home.lon)) {
+            motivo_tarea("geocerca: radio/altura/home invalidos");
             break;
         }
-        uint16_t us = c->dato.motor.us;
-        if (us < ESC_US_PARADO) us = ESC_US_PARADO;
-        if (us > BANCO_MOTOR_US_MAX) us = BANCO_MOTOR_US_MAX;  /* = ESC_US_MAXIMO (sin tope propio) */
-        v.banco_motor = c->dato.motor.indice;
-        v.banco_us = us;
-        v.banco_hasta_us = ahora_us + (int64_t)BANCO_MOTOR_TIMEOUT_MS * 1000;
-        char m[48];
-        snprintf(m, sizeof(m), "probar_motor M%d a %u us", v.banco_motor + 1, (unsigned)us);
-        motivo_tarea(m);
+        if (activos && v.geo.activa) {
+            /* R2F-03/07: con una geocerca vigilando en el aire no se mueve el centro ni el techo. */
+            motivo_tarea("geocerca: ya hay una en vuelo");
+            break;
+        }
+        v.geo = *g;
+        v.geo_fin_pendiente = false;
+        v.geo_vigilando = false;   /* actualizar_geocerca la reinicia con el home del plan y la altura del despegue */
+        v.geo_motivo = NULL;
+        motivo_tarea("geocerca de mision activa");
         break;
     }
-    case CMD_CALIBRAR_ESC:
-        if (c->dato.calibrar == CAL_FIN) {
-            /* "fin" siempre se acepta: terminar nunca es peligroso. */
-            v.calibrando = false;
-            motivo_tarea("calibrar_esc: fin");
-            break;
-        }
-        if (!banco_permitido("calibrar_esc")) break;
-        if (c->dato.calibrar == CAL_MAX && !v.calibrando && bateria_conectada()) {
-            /* Si los ESC ya tienen batería y armaron con 1000 us, mandarles 2000 us no
-             * los calibra: los motores giran A FONDO. El orden correcto es "max" con
-             * la batería DESconectada y luego conectarla (README 7.2-b). Sin medida
-             * de batería (-1) no se puede comprobar: queda en manos del procedimiento. */
-            motivo_tarea("desconecta la bateria antes de calibrar");
-            break;
-        }
-        v.banco_motor = -1;
-        v.calibrando = true;
-        v.calibrar_us = c->dato.calibrar == CAL_MAX ? ESC_US_MAXIMO : ESC_US_PARADO;
-        v.calibrar_hasta_us = ahora_us + CALIBRAR_MAX_US_TIEMPO;
-        motivo_tarea(c->dato.calibrar == CAL_MAX ? "calibrar_esc: max (2000 us)"
-                                                 : "calibrar_esc: min (1000 us)");
-        break;
     default:
         break;
     }
@@ -396,7 +527,16 @@ static void publicar(void)
     t->lazo_hz = v.lazo_hz;
     t->lazo_atraso_max_us = v.hueco_max_us;
     t->imu_errores_i2c = v.errores_i2c;
-    t->tabla_empuje_valida = v.tabla.valida;
+    /* L6-14: "tabla_empuje" = la tabla de NVS se USA (no solo es válida). */
+    t->tabla_empuje_valida = v.fuente_empuje == FUENTE_EMPUJE_TABLA;
+    t->fuente_empuje = v.fuente_empuje;
+    t->bateria_baja = v.arm.bateria_baja;
+    t->geocerca_activa = v.geo.activa;
+    t->geocerca_vigilando = v.geo_vigilando;
+    t->geocerca_fin_pendiente = v.geo_fin_pendiente;
+    t->geocerca_mision = v.geo.activa ? v.geo.mission_number : 0;
+    t->geocerca_dist_m = v.geo_vigilando ? v.geo_mon.distancia_m : -1.0f;
+    t->geocerca_alt_m = v.geo_vigilando && isfinite(v.geo_mon.altura_m) ? v.geo_mon.altura_m : -1.0f;
     t->cambios = v.cambios;
     copiar_motivo(t->motivo, v.motivo);
     vuelo_escribir_telemetria(t);   /* v_bateria lo pone vuelo_estado */
@@ -409,6 +549,7 @@ static void publicar(void)
 static void paso_de_vuelo(int64_t ahora_us)
 {
     vuelo_leer_entradas(&v.enlace);
+    leer_sensores();
     entradas_armado_t e;
     llenar_entradas(&e);
 
@@ -423,18 +564,13 @@ static void paso_de_vuelo(int64_t ahora_us)
     float acel_usar = armado_paso(&v.arm, &e, LAZO_DT_S);
     sincronizar_armado(false);
     bool activos = armado_motores_activos(&v.arm);
+    actualizar_geocerca(activos);
 
-    /* Cada cambio de estado reinicia el PID (armar, failsafe, desarmar): las
-     * integrales de un estado no deben empujar en el siguiente. */
+    /* El PID se reinicia al armar, al desarmar y en ERROR; NO al entrar a FAILSAFE: la
+     * integral compensa el centro de gravedad justo cuando empieza el descenso (L6-10). */
     if (v.arm.estado != v.estado_lazo_previo) {
-        controlador_reset(&v.ctl);
+        if (armado_reiniciar_pid(v.estado_lazo_previo, v.arm.estado)) controlador_reset(&v.ctl);
         v.estado_lazo_previo = v.arm.estado;
-    }
-    if (v.arm.estado == VUELO_ERROR || !v.enlace.enlace_autorizado || v.arm.modo != MODO_BANCO ||
-        v.arm.estado != VUELO_DESARMADO) {
-        /* Las pruebas de banco solo viven en banco + DESARMADO y con enlace: si el WS
-         * se cae con un motor girando en la mesa, se corta. */
-        cancelar_banco(v.arm.estado == VUELO_ERROR ? NULL : "banco: cancelado");
     }
     if (!activos && v.hay_tabla_pendiente) {
         aplicar_tabla(&v.tabla_pendiente);
@@ -445,15 +581,17 @@ static void paso_de_vuelo(int64_t ahora_us)
     bool vigente = v.enlace.hay_palancas && v.enlace.ms_sin_control <= CONTROL_VIGENTE_MS;
     if (v.arm.estado == VUELO_ARMADO) {
         float palanca = vigente ? v.enlace.palancas.potencia : 0.0f;
-        v.acelerador = acelerador_actualizar(v.acelerador, palanca, LAZO_DT_S);
+        /* En banco, tope por debajo de flotar (L6-05). */
+        v.acelerador = armado_limitar_acelerador(&v.arm, acelerador_actualizar(v.acelerador, palanca, LAZO_DT_S));
         acel_usar = v.acelerador;
     } else if (v.arm.estado == VUELO_FAILSAFE) {
-        v.acelerador = acel_usar;   /* la rampa de descenso del armado */
+        v.acelerador = acel_usar;   /* el descenso del armado */
     } else {
         v.acelerador = 0.0f;
     }
 
     if (activos) {
+        banco_cancelar(&v.banco, NULL);   /* y marca la batería como vista (R4F-04) */
         /* 6) Palancas "limpias": sin control reciente o en failsafe -> nivelar. */
         palancas_t p = v.enlace.hay_palancas ? v.enlace.palancas : (palancas_t){0};
         if (armado_nivelar(&v.arm, &e)) {
@@ -465,9 +603,10 @@ static void paso_de_vuelo(int64_t ahora_us)
         controlador_paso(&v.ctl, &v.kalman, &p, acel_usar, LAZO_DT_S, &mezcla);
 
         /* 7) Mezcla con ralentí (armado: los motores no paran del todo, para que el
-         *    ESC no tenga que arrancar desde cero en el aire). */
+         *    ESC no tenga que arrancar desde cero en el aire). Ya en el aire, el
+         *    acelerador a 0 conserva las correcciones de actitud (airmode, L6-04). */
         salida_mezcla_t sal;
-        mezclador_mezclar(&mezcla, &v.tabla, RALENTI_ARMADO, &sal);
+        mezclador_mezclar_aire(&mezcla, &v.tabla, RALENTI_ARMADO, armado_en_vuelo(&v.arm), &sal);
         /* Rampa por motor (Kconfig DRON_RAMPA_MOTOR_MS): sin escalones grandes de pulso. */
         for (int i = 0; i < NUM_MOTORES; i++) {
             rampa_us[i] = mezclador_rampa(rampa_us[i], sal.us[i], RAMPA_PASO_US);
@@ -479,8 +618,14 @@ static void paso_de_vuelo(int64_t ahora_us)
     } else {
         v.saturado = false;
         for (int i = 0; i < NUM_MOTORES; i++) rampa_us[i] = ESC_US_PARADO;   /* al armar parte de 1000 */
+        /* Banco: permiso (banco + desarmado + enlace), IMU lista, corte por volteo,
+         * tiempos y rampa: todo en banco.c. */
+        banco_entradas_t eb = entradas_banco();
+        if (v.arm.estado == VUELO_ERROR) eb.permitido = false;
         uint16_t us[NUM_MOTORES];
-        if (v.arm.estado != VUELO_ERROR && salida_banco(us, ahora_us)) {
+        bool girando = banco_paso(&v.banco, &eb, ahora_us, RAMPA_PASO_US, us);
+        sincronizar_banco();
+        if (girando) {
             memcpy(v.motores_us, us, sizeof(v.motores_us));
             esc_escribir(v.motores_us);
         } else {
@@ -492,6 +637,16 @@ static void paso_de_vuelo(int64_t ahora_us)
     publicar();
 }
 
+/* Fuerza específica vertical (g, + = arriba) desde el vector FRD y la actitud (grados). */
+#define TAU_GIRO_FS_S 0.03f
+static float acel_vertical_g(const vec3_t *f, float alabeo_deg, float cabeceo_deg)
+{
+    const float rad = 3.14159265f / 180.0f;
+    float sf = sinf(alabeo_deg * rad), cf = cosf(alabeo_deg * rad);
+    float st = sinf(cabeceo_deg * rad), ct = cosf(cabeceo_deg * rad);
+    return st * f->x - sf * ct * f->y - cf * ct * f->z;
+}
+
 static void procesar_muestra(const mpu_data_t *d, int64_t ahora_us)
 {
     const float acel[3] = {d->ax, d->ay, d->az};
@@ -500,6 +655,19 @@ static void procesar_muestra(const mpu_data_t *d, int64_t ahora_us)
     imu_a_cuerpo(&ORIENTACION, acel, giro, &m);       /* 1) */
     estimador_paso(&v.est, &m, LAZO_DT_S);            /* 2) dt = reloj del sensor */
     estimador_kalman(&v.est, &v.kalman);
+    /* Para el failsafe (armado.c), R4F-01: fuerza específica VERTICAL (marco tierra, + = arriba)
+     * = el vector FRD proyectado con la actitud del Kalman. Es lineal en la vibración: la lateral
+     * no suma y la vertical promedia 0 (el módulo |a| la rectificaba: +5-10 % con ±0.5 g, y el
+     * failsafe bajaba a 5-13 m/s). Quieto: (0, 0, -1) nivelado -> 1 g; inclinado o en pendiente,
+     * también 1 g. El giro se filtra POR EJE antes del módulo (mismo motivo). */
+    v.acel_g = acel_vertical_g(&m.acel_g, v.kalman.alabeo, v.kalman.cabeceo);
+    const float k_giro = LAZO_DT_S / (TAU_GIRO_FS_S + LAZO_DT_S);
+    v.giro_f[0] += (m.giro_dps.x - v.giro_f[0]) * k_giro;
+    v.giro_f[1] += (m.giro_dps.y - v.giro_f[1]) * k_giro;
+    v.giro_f[2] += (m.giro_dps.z - v.giro_f[2]) * k_giro;
+    v.giro_dps = sqrtf(v.giro_f[0] * v.giro_f[0] + v.giro_f[1] * v.giro_f[1] + v.giro_f[2] * v.giro_f[2]);
+    v.acel_valida = isfinite(v.acel_g) && isfinite(v.giro_dps);
+    if (!isfinite(v.giro_dps)) v.giro_f[0] = v.giro_f[1] = v.giro_f[2] = 0.0f;
     v.muestras_segundo++;
     v.t_ultima_muestra_us = ahora_us;
     paso_de_vuelo(ahora_us);
@@ -549,6 +717,9 @@ static void lazo(bool con_int)
         if (hueco_us > v.hueco_max_segundo_us) v.hueco_max_segundo_us = hueco_us;
         bool activos = armado_motores_activos(&v.arm);
         if (hueco_us > LAZO_ATRASO_MAX_MS * 1000u && activos) v.lazo_atrasado = true;
+        /* El vigía externo cortó las salidas (esta tarea estuvo parada con un motor
+         * girando): ya no se confía en el lazo -> ERROR (L6-13). */
+        if (esc_vigia_disparado()) v.lazo_atrasado = true;
 
         int n = v.imu_falla ? 0 : mpu_fifo_read(v.imu, rafaga, MAX_RAFAGA);
         if (n < 0) {
@@ -563,7 +734,9 @@ static void lazo(bool con_int)
              * muy despacio; si salta, en su lugar llegó un trozo de otro eje. */
             int salto = (int)rafaga[i].temp - v.temp_ref;
             if (salto > SALTO_TEMP_MAX || salto < -SALTO_TEMP_MAX) {
-                mpu_fifo_reset(v.imu);
+                /* Si el reinicio del FIFO falla, el driver lo reintenta y, si el FIFO quedó
+                 * apagado, lo rehabilita solo en mpu_fifo_read (L7-06). */
+                if (mpu_fifo_reset(v.imu) != ESP_OK) v.errores_i2c++;
                 v.errores_i2c++;
                 break;   /* el resto de la ráfaga también está corrido */
             }
@@ -579,7 +752,7 @@ static void lazo(bool con_int)
         int64_t limite_us = (int64_t)(activos ? LAZO_ATRASO_MAX_MS : IMU_MUERTA_DESARMADO_MS) * 1000;
         if (ahora - v.t_ultima_muestra_us > limite_us) v.imu_falla = true;
         if (procesadas == 0 &&
-            (v.imu_falla || v.lazo_atrasado || v.arm.estado == VUELO_ERROR || banco_activo())) {
+            (v.imu_falla || v.lazo_atrasado || v.arm.estado == VUELO_ERROR || banco_activo(&v.banco))) {
             /* Sin muestras igual hay que pasar a ERROR, parar motores y publicar. Y con
              * una prueba de banco en marcha (motor girando en la mesa) la cola (PARO) y
              * los tiempos del banco (3 s, 30 s) se atienden aunque la IMU calle: esta
@@ -652,7 +825,7 @@ void tarea_vuelo(void *arg)
     memset(&v, 0, sizeof(v));
     v.imu = cfg->imu;
     v.esc_ok = cfg->esc_ok;
-    v.banco_motor = -1;
+    banco_iniciar(&v.banco, CONFIG_DRON_CALIBRAR_MAX_S);
     for (int i = 0; i < NUM_MOTORES; i++) v.motores_us[i] = ESC_US_PARADO;
     armado_iniciar(&v.arm);
     v.estado_visto = v.arm.estado;
@@ -682,6 +855,20 @@ void tarea_vuelo(void *arg)
 #endif
         ESP_LOGI(TAG, "rampa de motores: %d ms de 1000 a 2000 us (%u us por ciclo)", CONFIG_DRON_RAMPA_MOTOR_MS,
                  (unsigned)RAMPA_PASO_US);
+        /* Acelerador de flotar para el failsafe (con la linealización ya decidida). */
+        configurar_armado();
+        if (v.arm.ajustes.acelerador_flotar > 0.0f) {
+            ESP_LOGI(TAG, "failsafe: flota al %.0f %% (peso %d g), desciende al %.0f %%",
+                     (double)(v.arm.ajustes.acelerador_flotar * 100.0f), CONFIG_DRON_PESO_G,
+                     (double)(v.arm.ajustes.acelerador_flotar * v.arm.ajustes.failsafe_factor * 100.0f));
+            if (v.arm.ajustes.acelerador_flotar > 0.9f) {
+                ESP_LOGW(TAG, "empuje/peso bajo: flota por encima del 90 %% (sin margen para corregir)");
+            }
+        } else {
+            ESP_LOGW(TAG, "failsafe: sin curvas ni tabla no se conoce el acelerador de flotar; "
+                          "se usará el que lleve el piloto");
+        }
+        if (esc_vigia_iniciar(VIGIA_ESC_MS) != ESP_OK) ESP_LOGE(TAG, "no se pudo crear el vigía de los ESC");
         if (mezclador_fijar_arranque(arranque)) {
             ESP_LOGI(TAG, "arranque compensado (sin tabla): M1 %u, M2 %u, M3 %u, M4 %u us", arranque[0],
                      arranque[1], arranque[2], arranque[3]);

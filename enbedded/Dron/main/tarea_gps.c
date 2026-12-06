@@ -103,7 +103,10 @@ static esp_err_t iniciar_con_pines(const pines_gps_t *pines, neo6m_handle_t *gps
         }
         return err;
     }
-    if (err != ESP_ERR_TIMEOUT) return err;
+    // ESP_FAIL = el GPS respondió ACK-NAK (rechazó CFG-RATE/PRT): el NMEA llega bien, así
+    // que se trata igual que el timeout -> solo lectura. Antes se reintentaba cada 30 s
+    // para siempre (L7-13).
+    if (err != ESP_ERR_TIMEOUT && err != ESP_FAIL) return err;
 
     // Llega NMEA (el cable TX del GPS está bien) pero el GPS no acepta comandos:
     // falla el cable hacia su RX. Mejor algo que nada: solo escuchar con su
@@ -169,7 +172,9 @@ void tarea_gps(void *arg)
         }
 
         publicado.listo = true;
-        publicado.fix = d.valid;
+        // valid ya caduca sin RMC reciente (driver, L7-12); además, si llegó GSA, su tipo
+        // de fix debe ser 2D o 3D (1 = sin fix).
+        publicado.fix = d.valid && (d.fix_type == 0 || d.fix_type >= 2);
         publicado.tipo_fix = d.fix_type;
         publicado.latitud = d.lat;
         publicado.longitud = d.lon;

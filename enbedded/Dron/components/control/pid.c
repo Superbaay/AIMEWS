@@ -20,8 +20,10 @@
 
 #define PI_F 3.14159265358979f
 
+/* También atrapa NaN: lo manda a 0 ("no corregir"), nunca a un extremo (L6-08). */
 static float limitar(float x, float lim)
 {
+    if (!isfinite(x)) return 0.0f;
     if (x > lim) return lim;
     if (x < -lim) return -lim;
     return x;
@@ -39,7 +41,11 @@ void pid_iniciar(pid_ctrl_t *p, ganancias_pid_t g, float limite_integral, float 
 
 void pid_fijar_ganancias(pid_ctrl_t *p, ganancias_pid_t g)
 {
-    p->g = g;   /* la integral está en unidades de salida: no hay que tocarla */
+    p->g = g;   /* la integral está en unidades de salida: cambiar ki no da saltos */
+    /* Pero ki = 0 significa "sin término I": si la integral se quedara congelada (hasta
+     * ±limite_integral) el ajuste típico en banco ("la I oscila -> ki = 0") no haría
+     * nada hasta desarmar (L6-09). */
+    if (!(g.ki > 0.0f)) p->integral = 0.0f;
 }
 
 void pid_reset(pid_ctrl_t *p)
@@ -52,6 +58,10 @@ void pid_reset(pid_ctrl_t *p)
 
 float pid_paso(pid_ctrl_t *p, float consigna, float medida, float dt, bool integral_en_cero)
 {
+    /* Una medida o consigna NaN/inf (dato corrupto) NO entra al estado: si llegara a
+     * medida_previa o a la integral, la salida quedaría en NaN hasta el siguiente reset
+     * (L6-08). Se devuelve 0 ("no corregir" este ms) y el estado sigue como estaba. */
+    if (!isfinite(consigna) || !isfinite(medida) || !isfinite(dt)) return 0.0f;
     float error = consigna - medida;
 
     /* ---- Derivada de la medición, filtrada ---- */
@@ -88,7 +98,7 @@ float pid_paso(pid_ctrl_t *p, float consigna, float medida, float dt, bool integ
          * cambia de signo, sí se integra (la integral empieza a bajar enseguida). */
         bool satura_arriba = salida_candidata > p->limite_salida && error > 0.0f;
         bool satura_abajo = salida_candidata < -p->limite_salida && error < 0.0f;
-        if (!satura_arriba && !satura_abajo) {
+        if (!satura_arriba && !satura_abajo && isfinite(candidata)) {
             p->integral = candidata;
         }
     }

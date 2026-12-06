@@ -43,3 +43,15 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # si no se confirma (ota_dron.c, al conectarse a la API), el bootloader vuelve
 # a la anterior. Cambia el bootloader: el primer flasheo tras esto va por USB.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# Firma de la app SIN Secure Boot (auditoría R1 L5-03, PROTOCOLO.md §6). APAGADA por
+# defecto: necesita una clave privada que NO va en el repo y, una vez activa, la placa
+# solo acepta por OTA .bin firmados con esa misma clave (perderla = volver al USB).
+# No toca eFuses ni el bootloader. Para activarla, copia estas 4 líneas SIN el "# " a
+# sdkconfig.defaults.local (privado), pon la ruta de tu clave, borra sdkconfig y compila:
+# CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=y
+# CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y
+# CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=y
+# CONFIG_SECURE_BOOT_SIGNING_KEY="C:/Users/<tu_usuario>/.samati/dron_ota_firma.pem"
+# Anti-rollback del bootloader (CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK) NO se usa: graba la
+# versión segura en eFuses (irreversible). El anti-downgrade lo hace ota_dron.c.

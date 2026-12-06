@@ -205,49 +205,389 @@ static void prueba_failsafe_por_desconexion(void)
     COMPROBAR(a.estado == VUELO_FAILSAFE);
 }
 
-static void prueba_rampa_y_desarme_al_final(void)
+/* L6-03: sin acelerómetro ni barómetro (lazo abierto), rampa hasta el descenso calculado
+ * (factor x flotar) y NUNCA desarma por tiempo (R2F-01). Con acelerómetro, la sonda (R3F-01). */
+static void prueba_rampa_y_tope_sin_sensores(void)
+{
+    armado_t a;
+    armado_iniciar(&a);
+    ajustes_armado_t c;
+    armado_ajustes_defecto(&c);
+    c.acelerador_flotar = 0.8f;
+    armado_configurar(&a, &c);
+    entradas_armado_t e = entradas_ok();
+    armar(&a, &e);
+    e.acelerador = 0.8f;
+    e.ms_sin_control = CONTROL_PERDIDO_MS + 1;
+    float acel = 0.0f, a_mitad = -1.0f, a_fin_rampa = -1.0f;
+    int paso_fin = -1;
+    for (int ms = 1; ms <= 200000; ms++) {
+        acel = armado_paso(&a, &e, DT);
+        e.acelerador = acel;   /* como tarea_vuelo: el acelerador sigue al del failsafe */
+        if (ms == 1000) a_mitad = acel;
+        if (ms == 2005) a_fin_rampa = acel;
+        if (a.estado != VUELO_FAILSAFE) {
+            paso_fin = ms;
+            break;
+        }
+    }
+    const float descenso = ARMADO_FS_FACTOR_DEFECTO * 0.8f;
+    COMPROBAR(fabsf(a_mitad - (0.8f + descenso) / 2.0f) < 2e-3f);
+    COMPROBAR(fabsf(a_fin_rampa - descenso) < 1e-4f);
+    /* R2F-01: sin barómetro, sin LiDAR y sin señal de contacto NUNCA desarma por tiempo
+     * (antes: a los 30 s, aunque siguiera en el aire). */
+    COMPROBAR(paso_fin == -1 && a.estado == VUELO_FAILSAFE && fabsf(acel - descenso) < 1e-4f);
+
+    /* Con acelerómetro (R3F-01): un golpe es un indicio -> sonda de suelo: con el acelerador
+     * bajando a 0.5 x flotar el acelerómetro sigue en 1 g -> "en tierra (sonda)" en segundos. */
+    armado_iniciar(&a);
+    armado_configurar(&a, &c);
+    e = entradas_ok();
+    armar(&a, &e);
+    e.acelerador = 0.8f;
+    e.ms_sin_control = CONTROL_PERDIDO_MS + 1;
+    e.acel_valida = true;
+    e.acel_g = 0.9f;
+    e.giro_dps = 2.0f;
+    paso_fin = -1;
+    for (int ms = 1; ms <= 200000; ms++) {
+        if (ms >= 5000 && ms < 5030) e.acel_g = 12.0f;        /* toca el suelo a los 5 s */
+        else if (ms >= 5030) e.acel_g = 1.0f;                  /* apoyado */
+        e.acelerador = armado_paso(&a, &e, DT);
+        if (a.estado != VUELO_FAILSAFE) {
+            paso_fin = ms;
+            break;
+        }
+    }
+    printf("    sin baro: golpe a los 5 s, desarme a los %d ms\n", paso_fin);
+    COMPROBAR(paso_fin > 5000 && paso_fin <= 10000);
+    COMPROBAR(strstr(a.motivo, "sonda") != NULL);
+
+    /* Con barómetro que dice que sigue bajando, un golpe (rama) no desarma: la sonda se aborta. */
+    armado_iniciar(&a);
+    armado_configurar(&a, &c);
+    e = entradas_ok();
+    armar(&a, &e);
+    e.acelerador = 0.8f;
+    e.ms_sin_control = CONTROL_PERDIDO_MS + 1;
+    e.acel_valida = true;
+    e.giro_dps = 2.0f;
+    e.baro_valido = true;
+    float h = 80.0f;
+    for (int ms = 1; ms <= 20000; ms++) {
+        h -= 1.5f * DT;
+        e.altura_m = h;
+        e.acel_g = (ms >= 3000 && ms < 3030) ? 12.0f : 1.0f;   /* golpe con una rama a 75 m */
+        e.acelerador = armado_paso(&a, &e, DT);
+    }
+    COMPROBAR(a.estado == VUELO_FAILSAFE);
+}
+
+/* ---- Simulación física del failsafe (L6-03, R2F-01): dron de masa m, empuje = W * acel / flotar_real ---- */
+typedef struct {
+    float t_desarme;       /* s desde el failsafe; -1 si no desarmó */
+    float h_desarme;       /* altura al desarmar */
+    float v_toque;         /* |v| al tocar el suelo (m/s); -1 si no tocó */
+    float h_max;
+    char motivo[48];
+} resultado_fs_t;
+
+static uint32_t semilla = 12345u;
+static float ruido(float amp)   /* uniforme en [-amp, amp], determinista */
+{
+    semilla = semilla * 1103515245u + 12345u;
+    return amp * (2.0f * (float)((semilla >> 8) & 0xFFFF) / 65535.0f - 1.0f);
+}
+
+static resultado_fs_t simular_failsafe(float flotar_est, float flotar_real, float h0, bool con_baro, bool con_lidar,
+                                       bool con_acel)
+{
+    armado_t a;
+    armado_iniciar(&a);
+    ajustes_armado_t c;
+    armado_ajustes_defecto(&c);
+    c.acelerador_flotar = flotar_est;
+    armado_configurar(&a, &c);
+    entradas_armado_t e = entradas_ok();
+    armar(&a, &e);
+    e.acelerador = flotar_real;          /* el piloto lo tenía flotando */
+    armado_paso(&a, &e, DT);
+    e.enlace_autorizado = false;         /* se cae el WS */
+    resultado_fs_t r = { -1.0f, 0.0f, -1.0f, h0, "" };
+    float h = h0, v = 0.0f, baro_publicado = h0, suma = 0.0f, fuerza_g = 1.0f;
+    int n_suma = 0, ms_golpe = 0;
+    bool toco = false;
+    for (int ms = 1; ms <= 400000; ms++) {
+        /* barómetro: media de cada 100 ms + ruido de ±5 cm (como tarea_barometro) */
+        suma += h;
+        n_suma++;
+        if (ms % 100 == 0) {
+            baro_publicado = suma / (float)n_suma + ruido(0.05f);
+            suma = 0.0f;
+            n_suma = 0;
+        }
+        e.baro_valido = con_baro;
+        e.altura_m = baro_publicado;
+        e.lidar_valido = con_lidar && h < 12.0f;
+        e.suelo_m = h + ruido(0.02f);
+        if (e.suelo_m < 0.0f) e.suelo_m = 0.0f;
+        /* acelerómetro: fuerza específica (1 g apoyado o flotando) + vibración de ±0.3 g */
+        e.acel_valida = con_acel;
+        e.acel_g = fuerza_g + ruido(0.3f);
+        e.giro_dps = 3.0f + ruido(2.0f);
+        float acel = armado_paso(&a, &e, DT);
+        if (a.estado != VUELO_FAILSAFE) {
+            r.t_desarme = (float)ms * DT;
+            r.h_desarme = h;
+            snprintf(r.motivo, sizeof(r.motivo), "%s", a.motivo);
+            break;
+        }
+        e.acelerador = acel;
+        /* física: a = g (T/W - 1) - arrastre */
+        float empuje_g = acel / flotar_real;
+        float acc = 9.81f * (empuje_g - 1.0f) - 0.05f * v * fabsf(v);
+        v += acc * DT;
+        h += v * DT;
+        fuerza_g = (acc + 9.81f) / 9.81f;
+        if (h <= 0.0f) {
+            if (!toco) {
+                r.v_toque = fabsf(v);
+                ms_golpe = 20;   /* el golpe: se frena en ~20 ms */
+            }
+            toco = true;
+            h = 0.0f;
+            if (v < 0.0f) v = 0.0f;
+            fuerza_g = 1.0f;
+        }
+        if (ms_golpe > 0) {
+            fuerza_g = 1.0f + r.v_toque / (9.81f * 0.02f);
+            ms_golpe--;
+        }
+        if (h > r.h_max) r.h_max = h;
+    }
+    return r;
+}
+
+static void prueba_failsafe_simulado(void)
+{
+    /* Con las curvas medidas del v1m (común 339 g/motor) y 1144 g: flotar = 0.844. */
+    float flotar = armado_flotar_estimado(1144.0f, 339.0f);
+    COMPROBAR(fabsf(flotar - 0.8437f) < 1e-3f);
+    COMPROBAR(armado_flotar_estimado(1144.0f, 0.0f) < 0.0f);   /* sin curvas ni tabla: desconocido */
+    /* Descenso abierto: T/W >= 0.85 (antes 0.40 -> T/W = 0.47, casi caída libre). */
+    COMPROBAR(ARMADO_FS_FACTOR_DEFECTO * flotar * 4.0f * 339.0f >= 0.85f * 1144.0f);
+
+    struct { const char *nombre; float est, real, h0; bool baro, lidar, acel; float v_max; bool desarma; } casos[] = {
+        {"baro+lidar, peso exacto, 10 m", 0.844f, 0.844f, 10.0f, true, true, true, 1.0f, true},
+        {"solo baro, peso exacto, 10 m", 0.844f, 0.844f, 10.0f, true, false, true, 1.0f, true},
+        {"solo baro, dron 15% mas liviano", 0.844f, 0.72f, 10.0f, true, false, true, 1.0f, true},
+        {"solo baro, dron 10% mas pesado", 0.844f, 0.93f, 10.0f, true, false, true, 1.5f, true},
+        {"solo baro, sin estimar flotar", -1.0f, 0.844f, 10.0f, true, false, true, 1.0f, true},
+        /* R6: sin barómetro, acelerador monótono que solo baja (FS_SB_*): toque más duro, acotado
+         * por la velocidad terminal en el piso de la bajada (0.80 x 0.90 del flotar: ~7.4 m/s con
+         * este arrastre de 0.05). */
+        {"solo lidar, peso exacto, 10 m", 0.844f, 0.844f, 10.0f, false, true, true, 7.5f, true},
+        {"sin sensores, 10 m", 0.844f, 0.844f, 10.0f, false, false, true, 7.5f, true},
+        /* R2F-01: desde alto (antes desarmaba en el aire a los 120 s / 30 s). */
+        {"solo baro, 60 m", 0.844f, 0.844f, 60.0f, true, false, true, 1.0f, true},
+        {"solo baro, 100 m", 0.844f, 0.844f, 100.0f, true, false, true, 1.0f, true},
+        {"baro+lidar, 122 m", 0.844f, 0.844f, 122.0f, true, true, true, 1.0f, true},
+        {"solo baro, 122 m, 10% mas pesado", 0.844f, 0.93f, 122.0f, true, false, true, 1.5f, true},
+        {"sin sensores, 122 m", 0.844f, 0.844f, 122.0f, false, false, true, 7.5f, true},
+        /* Sin nada que diga "suelo" (no pasa en el firmware: sin IMU no se arma): nunca desarma. */
+        {"sin sensores ni acelerometro, 30 m", 0.844f, 0.844f, 30.0f, false, false, false, 6.0f, false},
+    };
+    for (unsigned i = 0; i < sizeof(casos) / sizeof(casos[0]); i++) {
+        resultado_fs_t r = simular_failsafe(casos[i].est, casos[i].real, casos[i].h0, casos[i].baro, casos[i].lidar,
+                                            casos[i].acel);
+        printf("    %-36s desarme %6.1f s a h=%.2f m, toque %.2f m/s, h_max %.2f, \"%s\"\n", casos[i].nombre,
+               (double)r.t_desarme, (double)r.h_desarme, (double)r.v_toque, (double)r.h_max, r.motivo);
+        if (casos[i].desarma) COMPROBAR(r.t_desarme > 0.0f);   /* termina */
+        else COMPROBAR(r.t_desarme < 0.0f);
+        COMPROBAR(r.h_desarme < 0.05f);             /* NUNCA desarma en el aire */
+        COMPROBAR(r.v_toque >= 0.0f && r.v_toque <= casos[i].v_max);
+        COMPROBAR(r.h_max <= casos[i].h0 + 1.0f);   /* no se escapa hacia arriba */
+    }
+}
+
+/* R2F-06: tras aterrizar con el acelerador en 0, en_vuelo vuelve a false (sin airmode en
+ * tierra); con el acelerador en 0 en el AIRE (cayendo) no. */
+static void prueba_tierra_quita_airmode(void)
 {
     armado_t a;
     armado_iniciar(&a);
     entradas_armado_t e = entradas_ok();
     armar(&a, &e);
-    e.acelerador = 0.8f;           /* por encima del descenso: debe bajar */
-    e.ms_sin_control = CONTROL_PERDIDO_MS + 1;
-
-    float previo = 1.0f, acel = 0.0f;
-    bool siempre_baja = true;
-    int paso_fin = -1;
-    float acel_fin_rampa = -1.0f;
-    const int pasos_rampa = (int)(FAILSAFE_RAMPA_S * 1000.0f + 0.5f);
-    for (int ms = 1; ms <= 10000; ms++) {
-        acel = armado_paso(&a, &e, DT);
-        if (a.estado != VUELO_FAILSAFE) {
-            paso_fin = ms;
-            break;
-        }
-        if (acel > previo + 1e-6f) siempre_baja = false;
-        previo = acel;
-        if (ms == pasos_rampa + 5) acel_fin_rampa = acel;
+    e.acelerador = 0.5f;
+    for (int ms = 0; ms < 200; ms++) armado_paso(&a, &e, DT);
+    COMPROBAR(armado_en_vuelo(&a));
+    /* Corta el acelerador en el aire: cae (|a| ~ 0.1 g, baro bajando). */
+    e.acelerador = 0.0f;
+    e.acel_valida = true;
+    e.acel_g = 0.1f;
+    e.giro_dps = 5.0f;
+    e.baro_valido = true;
+    float h = 30.0f, v = 0.0f;
+    for (int ms = 0; ms < 1500; ms++) {
+        v -= 9.0f * DT;
+        h += v * DT;
+        e.altura_m = h;
+        armado_paso(&a, &e, DT);
     }
-    COMPROBAR(siempre_baja);
-    /* Al terminar la rampa (2 s) el acelerador vale el de descenso. */
-    COMPROBAR(fabsf(acel_fin_rampa - FAILSAFE_DESCENSO) < 1e-4f);
-    /* A los 8 s de failsafe: DESARMADO (±2 ms por la suma de floats). */
-    int esperado = (int)(FAILSAFE_DURACION_S * 1000.0f + 0.5f);
-    COMPROBAR(paso_fin >= esperado - 2 && paso_fin <= esperado + 2);
-    COMPROBAR(a.estado == VUELO_DESARMADO);
-    COMPROBAR(acel == 0.0f);
-    COMPROBAR(strcmp(a.motivo, "fin de failsafe") == 0);
-
-    /* A mitad de la rampa (1 s) la bajada es lineal: va a la mitad del camino. */
+    COMPROBAR(armado_en_vuelo(&a));
+    /* Apoyado: 1 g, sin giro, baro quieto: a 1 s deja de estar "en vuelo". */
+    e.acel_g = 1.0f;
+    e.altura_m = 0.0f;
+    int ms = 0;
+    while (armado_en_vuelo(&a) && ms < 3000) {
+        armado_paso(&a, &e, DT);
+        ms++;
+    }
+    COMPROBAR(!armado_en_vuelo(&a) && ms >= 990 && ms <= 1100);
+    COMPROBAR(a.estado == VUELO_ARMADO);
+    /* Vuelve a subir el acelerador: otra vez en vuelo. */
+    e.acelerador = 0.3f;
+    armado_paso(&a, &e, DT);
+    COMPROBAR(armado_en_vuelo(&a));
+    /* Sin acelerómetro ni barómetro ni LiDAR: no hay evidencia, se queda en vuelo (y a los
+     * 10 s de ralentí desarma, como siempre). */
     armado_iniciar(&a);
     e = entradas_ok();
     armar(&a, &e);
+    e.acelerador = 0.5f;
+    armado_paso(&a, &e, DT);
+    e.acelerador = 0.0f;
+    for (int i = 0; i < 3000; i++) armado_paso(&a, &e, DT);
+    COMPROBAR(armado_en_vuelo(&a));
+}
+
+/* L6-01: "armar" con el dron YA armado no es un armado nuevo (antes devolvía true y
+ * tarea_vuelo ponía el acelerador a 0 en pleno vuelo). */
+static void prueba_armar_repetido(void)
+{
+    armado_t a;
+    armado_iniciar(&a);
+    entradas_armado_t e = entradas_ok();
+    COMPROBAR(armado_pedir_armar(&a, &e) == ARMAR_NUEVO);
+    e.acelerador = 0.6f;
+    armado_paso(&a, &e, DT);
+    COMPROBAR(armado_pedir_armar(&a, &e) == ARMAR_YA_ARMADO);
+    COMPROBAR(a.estado == VUELO_ARMADO);
+    COMPROBAR(fabsf(armado_paso(&a, &e, DT) - 0.6f) < 1e-6f);
+    COMPROBAR(armado_en_vuelo(&a));
+}
+
+/* L6-05: en banco el acelerador queda por debajo de flotar. */
+static void prueba_banco_limita_acelerador(void)
+{
+    armado_t a;
+    armado_iniciar(&a);
+    COMPROBAR(armado_pedir_modo(&a, MODO_BANCO));
+    entradas_armado_t e = entradas_ok();
+    armar(&a, &e);
+    e.acelerador = 0.9f;
+    COMPROBAR(fabsf(armado_paso(&a, &e, DT) - ARMADO_BANCO_ACEL_MAX_DEFECTO) < 1e-6f);
+    COMPROBAR(fabsf(armado_limitar_acelerador(&a, 0.9f) - ARMADO_BANCO_ACEL_MAX_DEFECTO) < 1e-6f);
+    armado_desarmar(&a, "x");
+    COMPROBAR(armado_pedir_modo(&a, MODO_VUELO));
+    COMPROBAR(fabsf(armado_limitar_acelerador(&a, 0.9f) - 0.9f) < 1e-6f);
+}
+
+/* L6-07: batería en vuelo: aviso sostenido y aterrizaje si es crítica; armar sin medida lo dice. */
+static void prueba_bateria_en_vuelo(void)
+{
+    armado_t a;
+    armado_iniciar(&a);
+    entradas_armado_t e = entradas_ok();
+    e.v_celda = -1.0f;
+    armar(&a, &e);
+    COMPROBAR(strstr(a.motivo, "sin medir") != NULL);
+    armado_desarmar(&a, "x");
+    e = entradas_ok();
+    armar(&a, &e);
+    e.acelerador = 0.7f;
+    e.v_celda = 3.45f;
+    for (int ms = 0; ms < 2900; ms++) armado_paso(&a, &e, DT);
+    COMPROBAR(!a.bateria_baja);                 /* un bajón corto (carga) no avisa */
+    for (int ms = 0; ms < 200; ms++) armado_paso(&a, &e, DT);
+    COMPROBAR(a.bateria_baja);
+    COMPROBAR(strstr(a.motivo, "bateria baja") != NULL);
+    COMPROBAR(a.estado == VUELO_ARMADO);
+    e.v_celda = 3.2f;
+    for (int ms = 0; ms < 5100; ms++) armado_paso(&a, &e, DT);
+    COMPROBAR(a.estado == VUELO_FAILSAFE);
+    COMPROBAR(strstr(a.motivo, "bateria critica") != NULL);
+}
+
+/* L6-10: el PID no se reinicia de ARMADO a FAILSAFE (sí al armar, desarmar y en ERROR). */
+static void prueba_reinicio_pid(void)
+{
+    COMPROBAR(!armado_reiniciar_pid(VUELO_ARMADO, VUELO_FAILSAFE));
+    COMPROBAR(armado_reiniciar_pid(VUELO_DESARMADO, VUELO_ARMADO));
+    COMPROBAR(armado_reiniciar_pid(VUELO_ARMADO, VUELO_DESARMADO));
+    COMPROBAR(armado_reiniciar_pid(VUELO_FAILSAFE, VUELO_DESARMADO));
+    COMPROBAR(armado_reiniciar_pid(VUELO_ARMADO, VUELO_ERROR));
+    COMPROBAR(!armado_reiniciar_pid(VUELO_ARMADO, VUELO_ARMADO));
+}
+
+/* L6-11: dt inválido no congela el failsafe ni desarma al instante. */
+static void prueba_dt_invalido(void)
+{
+    armado_t a;
+    armado_iniciar(&a);
+    entradas_armado_t e = entradas_ok();
+    armar(&a, &e);
     e.acelerador = 0.8f;
     e.ms_sin_control = CONTROL_PERDIDO_MS + 1;
-    for (int ms = 1; ms <= 1000; ms++) acel = armado_paso(&a, &e, DT);
-    float mitad = 0.8f + (FAILSAFE_DESCENSO - 0.8f) * (1000.0f / (FAILSAFE_RAMPA_S * 1000.0f));
-    COMPROBAR(fabsf(acel - mitad) < 2e-3f);
+    float acel = 0.0f;
+    for (int i = 0; i < 20000; i++) acel = armado_paso(&a, &e, 0.0f);
+    COMPROBAR(a.estado == VUELO_FAILSAFE);
+    COMPROBAR(fabsf(acel - ARMADO_FS_FACTOR_DEFECTO * 0.8f) < 1e-3f);   /* la rampa avanzó */
+    armado_iniciar(&a);
+    e = entradas_ok();
+    armar(&a, &e);
+    armado_paso(&a, &e, -1.0f);
+    armado_paso(&a, &e, NAN);
+    COMPROBAR(a.estado == VUELO_ARMADO);   /* antes: "10 s en ralenti" al instante */
+}
+
+/* Failsafe sin haber despegado (acelerador siempre < 0.15): no hay nada que aterrizar. */
+static void prueba_failsafe_sin_despegar(void)
+{
+    armado_t a;
+    armado_iniciar(&a);
+    entradas_armado_t e = entradas_ok();
+    armar(&a, &e);
+    e.acelerador = 0.1f;
+    e.enlace_autorizado = false;
+    COMPROBAR(armado_paso(&a, &e, DT) == 0.0f);
+    COMPROBAR(a.estado == VUELO_DESARMADO);
+    COMPROBAR(strstr(a.motivo, "no habia despegado") != NULL);
+}
+
+static void prueba_geocerca_failsafe(void)
+{
+    armado_t a;
+    armado_iniciar(&a);
+    entradas_armado_t e = entradas_ok();
+    armar(&a, &e);
+    e.acelerador = 0.6f;
+    for (int ms = 0; ms < 100; ms++) armado_paso(&a, &e, DT);
+    COMPROBAR(a.estado == VUELO_ARMADO);
+    e.geocerca_motivo = "failsafe: fuera de geocerca";
+    float acel = armado_paso(&a, &e, DT);
+    COMPROBAR(a.estado == VUELO_FAILSAFE);
+    COMPROBAR(strcmp(a.motivo, "failsafe: fuera de geocerca") == 0);
+    COMPROBAR(acel > 0.0f && acel <= 0.6f + 1e-6f);   /* desciende, no corta */
+    /* En banco la geocerca no aplica. */
+    armado_iniciar(&a);
+    COMPROBAR(armado_pedir_modo(&a, MODO_BANCO));
+    e = entradas_ok();
+    armar(&a, &e);
+    e.acelerador = 0.2f;
+    e.geocerca_motivo = "failsafe: fuera de geocerca";
+    armado_paso(&a, &e, DT);
+    COMPROBAR(a.estado == VUELO_ARMADO);
 }
 
 static void prueba_failsafe_no_sube_acelerador(void)
@@ -433,7 +773,16 @@ int main(void)
         {"nivelar a los 300 ms", prueba_nivelar_a_los_300_ms},
         {"armado -> FAILSAFE a los 1000 ms", prueba_failsafe_a_los_1000_ms},
         {"FAILSAFE por desconexion del WS", prueba_failsafe_por_desconexion},
-        {"rampa y desarme al final del failsafe", prueba_rampa_y_desarme_al_final},
+        {"failsafe: rampa y NUNCA desarma por tiempo sin suelo (L6-03, R2F-01)", prueba_rampa_y_tope_sin_sensores},
+        {"failsafe simulado: aterriza y no desarma en el aire (L6-03)", prueba_failsafe_simulado},
+        {"armar repetido no reinicia (L6-01)", prueba_armar_repetido},
+        {"banco limita el acelerador (L6-05)", prueba_banco_limita_acelerador},
+        {"bateria en vuelo (L6-07)", prueba_bateria_en_vuelo},
+        {"PID no se reinicia al entrar a failsafe (L6-10)", prueba_reinicio_pid},
+        {"dt invalido (L6-11)", prueba_dt_invalido},
+        {"failsafe sin despegar desarma", prueba_failsafe_sin_despegar},
+        {"geocerca violada -> FAILSAFE (P1)", prueba_geocerca_failsafe},
+        {"tierra tras aterrizar quita el airmode (R2F-06)", prueba_tierra_quita_airmode},
         {"failsafe nunca sube el acelerador", prueba_failsafe_no_sube_acelerador},
         {"banco: perdida de enlace desarma ya", prueba_banco_desarma_de_inmediato},
         {"volteo > 60 grados desarma", prueba_volteo_desarma},

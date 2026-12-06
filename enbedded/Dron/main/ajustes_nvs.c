@@ -29,8 +29,10 @@
 
 #include <math.h>
 #include <string.h>
+#include "sdkconfig.h"
 #include "esp_log.h"
 #include "nvs.h"
+#include "nvs_flash.h"
 #include "pid.h"
 #include "mezclador.h"
 
@@ -193,18 +195,23 @@ esp_err_t ajustes_guardar_empuje(const tabla_empuje_t *t)
 static bool kalman_valido(const kalman_ajuste_t *k)
 {
     return isfinite(k->q_angulo) && isfinite(k->q_sesgo) && isfinite(k->r_medida) && k->q_angulo > 0.0f
-           && k->q_sesgo > 0.0f && k->r_medida > 0.0f;
+           && k->q_sesgo > 0.0f && k->r_medida > 0.0f && isfinite(k->acel_tol_g) && k->acel_tol_g >= 0.0f
+           && isfinite(k->giro_ref_dps) && k->giro_ref_dps >= 0.0f;
 }
 
 void ajustes_leer_kalman(kalman_ajuste_t *k)
 {
-    static const kalman_ajuste_t defecto = KALMAN_AJUSTE_DEFECTO;
+    static kalman_ajuste_t defecto = KALMAN_AJUSTE_DEFECTO;
+    /* R6F-05: la confianza adaptativa por defecto sale de Kconfig (ajustable sin tocar código). */
+    defecto.acel_tol_g = (float)CONFIG_DRON_KALMAN_ACEL_TOL_MG / 1000.0f;
+    defecto.giro_ref_dps = (float)CONFIG_DRON_KALMAN_GIRO_REF_DDPS / 10.0f;
     blob_kalman_t b;
     bool ok = leer_blob(CLAVE_KALMAN, &b, sizeof(b)) && cabecera_ok(&b.cab, sizeof(b.k), CLAVE_KALMAN)
               && kalman_valido(&b.k);
     *k = ok ? b.k : defecto;
-    ESP_LOGI(TAG, "Kalman %s (Q_ang %.4g, Q_sesgo %.4g, R %.4g)", ok ? "leído de NVS" : "por defecto",
-             (double)k->q_angulo, (double)k->q_sesgo, (double)k->r_medida);
+    ESP_LOGI(TAG, "Kalman %s (Q_ang %.4g, Q_sesgo %.4g, R %.4g, tol |f| %.3f g, giro ref %.1f dps)",
+             ok ? "leído de NVS" : "por defecto", (double)k->q_angulo, (double)k->q_sesgo, (double)k->r_medida,
+             (double)k->acel_tol_g, (double)k->giro_ref_dps);
 }
 
 esp_err_t ajustes_guardar_kalman(const kalman_ajuste_t *k)
@@ -212,4 +219,66 @@ esp_err_t ajustes_guardar_kalman(const kalman_ajuste_t *k)
     if (!kalman_valido(k)) return ESP_ERR_INVALID_ARG;
     blob_kalman_t b = {.cab = cabecera(sizeof(b.k)), .k = *k};
     return guardar_blob(CLAVE_KALMAN, &b, sizeof(b));
+}
+
+/* ------------------------------------------------------------- credenciales
+ * Auditoría R1 L5-07: con las contraseñas en Kconfig, cada .bin que se sube para OTA
+ * las lleva en claro (y la API lo entrega a cualquier máquina registrada). En una
+ * partición NVS propia ("cred") NO viajan en el .bin ni se borran con la de ajustes.
+ * Sigue sin cifrar en la flash: cifrarla exige quemar eFuses (irreversible), ver
+ * PROTOCOLO.md §6. Una tabla de particiones sin "cred" (placa aún sin reflashear por
+ * USB, o firmware llegado por OTA) da ESP_ERR_NOT_FOUND: se usan los de Kconfig. */
+#define CRED_PARTICION "cred"
+#define CRED_ESPACIO   "cred"
+
+/* Copia "clave" a destino solo si existe y cabe entera (nunca a medias). */
+static int leer_texto_cred(nvs_handle_t h, const char *clave, char *destino, size_t tam)
+{
+    char tmp[96];
+    size_t n = sizeof(tmp);
+    if (nvs_get_str(h, clave, tmp, &n) != ESP_OK || n > tam) return 0;
+    memcpy(destino, tmp, n);   // n incluye el '\0'
+    return 1;
+}
+
+int ajustes_leer_credenciales(credenciales_t *c)
+{
+    esp_err_t err = nvs_flash_init_partition(CRED_PARTICION);
+    if (err == ESP_ERR_NOT_FOUND) return 0;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "partición de credenciales ilegible (%s): se usan las de Kconfig", esp_err_to_name(err));
+        return 0;
+    }
+    nvs_handle_t h;
+    if (nvs_open_from_partition(CRED_PARTICION, CRED_ESPACIO, NVS_READONLY, &h) != ESP_OK) return 0;
+    int n = 0;
+    n += leer_texto_cred(h, "wifi_ssid", c->wifi_ssid, sizeof(c->wifi_ssid));
+    n += leer_texto_cred(h, "wifi_pass", c->wifi_pass, sizeof(c->wifi_pass));
+    n += leer_texto_cred(h, "wifi_ssid2", c->wifi_ssid2, sizeof(c->wifi_ssid2));
+    n += leer_texto_cred(h, "wifi_pass2", c->wifi_pass2, sizeof(c->wifi_pass2));
+    n += leer_texto_cred(h, "maq_pass", c->maquina_pass, sizeof(c->maquina_pass));
+    nvs_close(h);
+    return n;
+}
+
+/* R4F-06: contador de encendidos (u32 en NVS, +1 en cada llamada). 0 si NVS no está disponible.
+ * Lo usa enlace_api para que estado_dron.arranque cambie SIEMPRE entre encendidos, aunque el
+ * generador aleatorio repitiera (sin RF activa el del S3 es solo pseudoaleatorio). Se llama una
+ * vez al arrancar (motores parados: escribir en flash no estorba al lazo). */
+uint32_t ajustes_contar_arranque(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(AJUSTES_ESPACIO, NVS_READWRITE, &h) != ESP_OK) return 0;
+    uint32_t n = 0;
+    if (nvs_get_u32(h, "arranques", &n) != ESP_OK) n = 0;
+    n++;
+    if (n == 0) n = 1;
+    esp_err_t err = nvs_set_u32(h, "arranques", n);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "no se pudo contar el arranque: %s", esp_err_to_name(err));
+        return 0;
+    }
+    return n;
 }

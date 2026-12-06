@@ -62,9 +62,10 @@ serigrafía de tu placa que esos pines existen (las S3 N16R8 genéricas copian e
   **TODO(Baay):** confirma en tu placa a qué pin va ese 5 V (en el DevKitC-1 es el pin "5V").
 - **Sensores (28-nov):** mismo cableado que `Examples/Dron_telemetria_ws` y las mismas tareas (`main/sensores.c`,
   `tarea_barometro.c`, `tarea_gps.c`, `tarea_lidar.c`, todas en el núcleo 0). Se apagan uno por uno en
-  `menuconfig` (`DRON_BAROMETRO`, `DRON_GPS`, `DRON_LIDAR`). Si alguno falta, el dron vuela igual: el GPS y el
-  LiDAR reintentan solos (se pueden conectar en caliente) y el panel pinta "—". El lazo de vuelo todavía NO los usa
-  (no hay modo de altura fija ni de posición): por ahora solo van a la telemetría y a la autoprueba.
+  `menuconfig` (`DRON_BAROMETRO`, `DRON_GPS`, `DRON_LIDAR`). **R6: sin barómetro sano (presente, con dato fresco y
+  no trabado) NO se arma en modo vuelo** ("armar: sin barometro (modo vuelo)"); en banco sí. Sin GPS o sin LiDAR
+  el dron vuela igual: reintentan solos (se pueden conectar en caliente) y el panel pinta "—". El lazo de vuelo
+  no tiene modo de altura fija ni de posición: barómetro y LiDAR los usa el failsafe; el GPS, la geocerca.
 - **No conectes el USB y el BEC a la vez** si tu placa no tiene diodo entre VBUS y 5V (dos fuentes de 5 V
   en paralelo). Para las pruebas con USB (7.1) deja el BEC desconectado.
 
@@ -113,7 +114,7 @@ lee cada 2 muestras). `err` = reinicios del FIFO (desbordado o desalineado), acu
 |---|---|---|
 | DESARMADO | 1000 µs (o la prueba de banco) | `armar` si: IMU calibrada, nivelado (< 10°), acelerador y palanca de potencia en 0, enlace activo, palancas < 300 ms (en modo **vuelo**), batería ≥ 3.3 V/celda |
 | ARMADO | ralentí 5 % + PID | `desarmar`, `paro_emergencia` (1000 µs ya), volteo > 60°, 10 s con acelerador en 0, sin palancas > 1 s o WS caído → FAILSAFE |
-| FAILSAFE | nivelado, acelerador en rampa (2 s) hasta el de descenso | a los 8 s desarma; `paro`/`desarmar` en cualquier momento. Que vuelva el enlace NO lo saca |
+| FAILSAFE | nivelado; el "1 g en vuelo" del acelerómetro vertical se mide VOLANDO (ARMADO con palancas frescas, sin contar lo que aceleró: R5F-01/05). Bajada en lazo de velocidad vertical: con barómetro 1.5 m/s alto, 0.5 m/s cerca del suelo (complementario con sesgo del acelerómetro; tope = el mayor entre el acelerador del piloto y el flotar configurado, R5F-04); tope = el mayor entre el acelerador del piloto, el configurado y el flotar APRENDIDO con el baro en vuelo; si sigue bajando de más 4 s, aprende que pesa más, R6F-06). Si el barómetro falla en el aire (R6; sin él no se arma): acelerador MONÓTONO que solo baja, desde 0.95 × mín(configurado, aprendido) (0.90 sin aprendido) a 0.4 %/s hasta 0.80 de ese valor; nunca sube por una estimación, el toque es más duro (ver PROTOCOLO.md) | desarma SOLO en tierra con la sonda de suelo (acelerador a la mitad de lo que llevaba y la vertical sigue en 1 g, sin giro, sin subir ni bajar, 1 s; se sondea al tocar, con el LiDAR < 40 cm y cada 10 s; si no confirma, vuelve a subir el acelerador). El LiDAR solo no desarma (R4F-07). Nunca por tiempo. `paro`/`desarmar` en cualquier momento. Que vuelva el enlace NO lo saca |
 | ERROR | 1000 µs | solo reiniciando (IMU sin muestras o lazo atrasado > 20 ms con motores activos) |
 
 - Sin palancas > 300 ms: alabeo, cabeceo y guiñada a 0 (nivelar); la potencia se mantiene.
@@ -152,7 +153,7 @@ lee cada 2 muestras). `err` = reinicios del FIFO (desbordado o desalineado), acu
   4. `desarmar`. (Si el panel deja de mandar palancas más de 1 s con potencia puesta, en banco se desarma
      solo.)
 - **d.** Failsafe: armado en banco, corta la API o el WiFi del router → debe pasar a DESARMADO
-  (en modo vuelo: FAILSAFE a > 1 s y DESARMADO a los 8 s).
+  (en modo vuelo: FAILSAFE a > 1 s y, apoyado en la mesa, DESARMADO por la sonda de suelo en ~2-4 s).
 
 ### 7.2 Sin hélices, con batería
 

@@ -68,6 +68,14 @@ bool vuelo_enviar_comando(const comando_vuelo_t *cmd)
     return xQueueSend(cola_comandos, cmd, 0) == pdTRUE;   /* 0 = nunca bloquea al enlace */
 }
 
+bool vuelo_fijar_geocerca(const geocerca_t *g)
+{
+    if (!g) return false;
+    comando_vuelo_t cmd = {.tipo = CMD_GEOCERCA};
+    cmd.dato.geocerca = *g;
+    return vuelo_enviar_comando(&cmd);
+}
+
 void vuelo_publicar_palancas(const palancas_t *p)
 {
     /* La hora de llegada se toma AQUÍ con el mismo reloj que usa tarea_vuelo

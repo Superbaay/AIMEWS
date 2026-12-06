@@ -140,8 +140,38 @@ static void prueba_ganancias_validas(void)
     for (int i = 0; i < NUM_EJES_PID; i++) REVISAR(pid_ganancias_validas((eje_pid_t)i, defecto[i]));
 }
 
+/* L6-08: una medida NaN no envenena el PID (antes: salida, integral y derivada NaN para siempre). */
+static void prueba_nan_no_envenena(void)
+{
+    pid_ctrl_t p = nuevo(0.01f, 1.0f, 0.001f, 0.15f, 0.5f, PID_DERIVADA_CORTE_HZ);
+    for (int i = 0; i < 10; i++) pid_paso(&p, 1.0f, 0.0f, DT, false);
+    float u_nan = pid_paso(&p, 1.0f, NAN, DT, false);
+    REVISAR_CERCA(u_nan, 0.0f, 0.0f);                 /* ese ms: "no corregir" */
+    REVISAR(isfinite(p.integral) && isfinite(p.derivada) && isfinite(p.medida_previa));
+    pid_paso(&p, NAN, 0.0f, DT, false);
+    pid_paso(&p, 1.0f, INFINITY, DT, false);
+    pid_paso(&p, 1.0f, 0.0f, NAN, false);
+    float u = 0.0f;
+    for (int i = 0; i < 1000; i++) u = pid_paso(&p, 1.0f, 0.0f, DT, false);
+    REVISAR(isfinite(u) && isfinite(p.integral) && isfinite(p.derivada));
+    REVISAR(u > 0.0f);   /* sigue corrigiendo hacia el lado correcto */
+}
+
+/* L6-09: ki = 0 en vuelo quita el término I (antes quedaba congelado hasta ±0.15). */
+static void prueba_ki_cero_borra_integral(void)
+{
+    pid_ctrl_t p = nuevo(0.0f, 1.0f, 0.0f, 0.15f, 0.5f, 0.0f);
+    for (int i = 0; i < 2000; i++) pid_paso(&p, 1.0f, 0.0f, DT, false);
+    REVISAR_CERCA(p.integral, 0.15f, 1e-6f);
+    pid_fijar_ganancias(&p, (ganancias_pid_t){ 0.0f, 0.0f, 0.0f });
+    REVISAR_CERCA(pid_paso(&p, 0.0f, 0.0f, DT, false), 0.0f, 0.0f);
+    REVISAR_CERCA(p.integral, 0.0f, 0.0f);
+}
+
 int main(void)
 {
+    CORRER(prueba_nan_no_envenena);
+    CORRER(prueba_ki_cero_borra_integral);
     CORRER(prueba_proporcional);
     CORRER(prueba_integral);
     CORRER(prueba_anti_windup);

@@ -3,6 +3,7 @@
  * acelerador integrado (plan 5.6, 5.6b y 7.1-a).
  */
 #include "mezclador.h"
+#include "actitud.h"
 #include "prueba.h"
 
 #define TOL 1e-5f
@@ -287,6 +288,47 @@ static void prueba_rampa(void)
 }
 
 /* Curvas de empuje (0.1.6): inversa exacta, sin extrapolar, prioridad sobre la tabla. */
+/* Orientación calibrada del v1m: rotación válida (det +1) y lo medido: girar el sensor sobre su +Y
+ * aparece como ALABEO negativo... (cuerpo X = −y_s, cuerpo Y = −x_s, cuerpo Z = −z_s). */
+static void prueba_orientacion_v1m(void)
+{
+    const orientacion_imu_t o = ORIENTACION_IMU_SAMATI_V1M;
+    int m[3][3] = {{0}};
+    for (int i = 0; i < 3; i++) m[i][o.eje[i]] = o.signo[i];
+    const int det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                    m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    REVISAR(det == 1);
+    const float acel[3] = { 0.1f, 0.2f, 0.97f }, giro[3] = { 10.0f, 20.0f, 30.0f };
+    muestra_imu_t s;
+    imu_a_cuerpo(&o, acel, giro, &s);
+    REVISAR_CERCA(s.giro_dps.x, -20.0f, 1e-6f);   /* X cuerpo = −y sensor */
+    REVISAR_CERCA(s.giro_dps.y, -10.0f, 1e-6f);   /* Y cuerpo = −x sensor */
+    REVISAR_CERCA(s.giro_dps.z, -30.0f, 1e-6f);
+    REVISAR_CERCA(s.acel_g.z, -0.97f, 1e-6f);      /* nivelado: f_z = −1 g como en GY521_ARRIBA */
+}
+
+/* L6-04: con el dron en el aire (en_vuelo) y el acelerador en 0, las correcciones siguen
+ * (antes: los 4 al ralentí igual y u_alabeo ignorado -> caída sin estabilización). */
+static void prueba_airmode(void)
+{
+    entrada_mezcla_t e = { .potencia = 0.0f, .u_alabeo = 0.5f, .u_cabeceo = 0.0f, .u_guinada = 0.0f };
+    salida_mezcla_t s;
+    mezclador_mezclar_aire(&e, NULL, RALENTI_ARMADO, true, &s);
+    REVISAR(s.us[MOTOR_M3] > s.us[MOTOR_M1]);          /* alabeo + -> suben los de la izquierda */
+    REVISAR(s.us[MOTOR_M4] > s.us[MOTOR_M2]);
+    for (int m = 0; m < NUM_MOTORES; m++) REVISAR(s.empuje[m] >= RALENTI_ARMADO - TOL);
+    /* Sin despegar (en el suelo): igual que antes, todos al ralentí sin corrección. */
+    mezclador_mezclar_aire(&e, NULL, RALENTI_ARMADO, false, &s);
+    REVISAR(s.us[MOTOR_M3] == s.us[MOTOR_M1]);
+    /* Desarmado (ralentí 0): nunca hay airmode, 1000 us exactos. */
+    mezclador_mezclar_aire(&e, NULL, 0.0f, true, &s);
+    for (int m = 0; m < NUM_MOTORES; m++) REVISAR(s.us[m] == ESC_US_PARADO);
+    /* Potencia NaN en el aire: ralentí + corrección, nunca a fondo. */
+    e.potencia = NAN;
+    mezclador_mezclar_aire(&e, NULL, RALENTI_ARMADO, true, &s);
+    for (int m = 0; m < NUM_MOTORES; m++) REVISAR(s.empuje[m] <= RALENTI_ARMADO + 1.0f + TOL && s.empuje[m] <= 1.0f);
+}
+
 static void prueba_curvas(void)
 {
     const curva_empuje_t lin = { CURVA_LINEAL, 1100.0f, 0.6f, 0.0f, 1700.0f };              /* 360 g a 1700 */
@@ -346,6 +388,7 @@ static void prueba_curvas(void)
 
 int main(void)
 {
+    CORRER(prueba_airmode);
     CORRER(prueba_signo_alabeo);
     CORRER(prueba_signo_cabeceo);
     CORRER(prueba_signo_guinada);
@@ -360,6 +403,7 @@ int main(void)
     CORRER(prueba_espejo_guinada);
     CORRER(prueba_rampa);
     CORRER(prueba_curvas);
+    CORRER(prueba_orientacion_v1m);
     CORRER(prueba_compensar_arranque);   /* al final: deja el mezclador sin compensar */
     return resultado_pruebas();
 }

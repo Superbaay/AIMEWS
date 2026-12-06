@@ -2,7 +2,7 @@
 #  - Dentro de ESP-IDF (idf.py build): se registra como componente normal.
 #  - En la PC: cmake -S components/control -B components/control/build_pc -G Ninja && cmake --build build_pc && ctest --test-dir build_pc
 #    (gcc de MSYS2 en esta PC). Las pruebas viven en test/ (dueño: B-CONTROL).
-set(fuentes_control actitud.c pid.c mezclador.c controlador.c)
+set(fuentes_control actitud.c pid.c mezclador.c controlador.c banco.c geocerca.c)
 
 if(ESP_PLATFORM)
     idf_component_register(SRCS ${fuentes_control}

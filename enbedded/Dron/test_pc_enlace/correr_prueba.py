@@ -36,6 +36,8 @@ def compilar() -> pathlib.Path:
         fuentes.append(str(CONTROL / "mezclador.c"))
         defines.append("-DCON_MEZCLADOR_REAL")
         reales.append("mezclador.c")
+    # geocerca.c (B4): parsear_mision usa sus reglas (geocerca_valida_plan).
+    fuentes.append(str(CONTROL / "geocerca.c"))
     if len(reales) < 2:
         fuentes.append(str(AQUI / "stub_control.c"))
     print("control real:", reales or "ninguno (stub)")
@@ -64,7 +66,7 @@ TELEMETRIA_PROTOCOLO = json.loads("""
                             "pitch_velocity":0.0,"roll_velocity":0.0,"yaw_velocity":0.0},
   "vuelo":{"estado":"DESARMADO","modo":"vuelo","motores_us":[1000,1000,1000,1000],
            "potencia":0.0,"failsafe":false,"ms_sin_control":0,"lazo_hz":1000,"saturado":false,
-           "tabla_empuje":false},
+           "tabla_empuje":false,"fuente_empuje":"lineal","bateria_baja":false,"geocerca":{"activa":false}},
   "batery":{"voltaje":12.4,"celdas":3},
   "barometer":{"pressure":781.53,"temperature":24.1,"altitude":0.0},
   "gps":{"latitude":19.4326077,"longitude":-99.133208,"altitude":2240.5,"speed":0.3,
@@ -137,8 +139,23 @@ def main() -> int:
     revisa(t.get("datos", {}).get("acelerometer_gyroscope", {}).get("roll_angle") == 1.25, "roll_angle = alabeo Kalman")
     revisa(t.get("datos", {}).get("acelerometer_gyroscope", {}).get("pitch_angle") == -2.5, "pitch_angle = cabeceo Kalman")
     revisa(t.get("datos", {}).get("vuelo", {}).get("modo") == "banco", "vuelo.modo")
+    revisa(t.get("datos", {}).get("vuelo", {}).get("fuente_empuje") == "curvas"
+           and t["datos"]["vuelo"].get("bateria_baja") is True, "vuelo.fuente_empuje y vuelo.bateria_baja (B4)")
+    revisa(mensajes.get("telemetria_estado_raro", {}).get("datos", {}).get("vuelo", {}).get("fuente_empuje") == "lineal",
+           "fuente_empuje fuera de rango -> lineal")
     grande = mensajes.get("telemetria_grande", {})
-    revisa(not misma_forma(grande, TELEMETRIA_PROTOCOLO), "telemetría peor caso cabe y conserva la forma")
+    # "geocerca" cambia de claves según el estado (R2F-02): se compara aparte.
+    proto_sin_geo = json.loads(json.dumps(TELEMETRIA_PROTOCOLO))
+    proto_sin_geo["datos"]["vuelo"].pop("geocerca")
+    geo_grande = grande.get("datos", {}).get("vuelo", {}).pop("geocerca", {})
+    revisa(not misma_forma(grande, proto_sin_geo)
+           and set(geo_grande) == {"activa", "mision", "vigilando", "fin_pendiente", "distancia_m", "altura_m"},
+           "telemetría peor caso cabe y conserva la forma")
+    tg = mensajes.get("telemetria_geocerca", {}).get("datos", {}).get("vuelo", {}).get("geocerca", {})
+    revisa(tg == {"activa": True, "mision": 41, "vigilando": True, "fin_pendiente": False, "distancia_m": 87,
+                  "altura_m": 12.3}, "R2F-02: geocerca real en la telemetría")
+    revisa(mensajes.get("estado_dron_geocerca", {}).get("geocerca") == {"activa": False},
+           "R2F-02: geocerca en estado_dron")
     s = mensajes.get("telemetria_sin_imu", {})
     revisa("acelerometer_gyroscope" not in s.get("datos", {}) and "batery" not in s.get("datos", {}),
            "sin IMU ni batería: esos bloques no van")
@@ -154,15 +171,35 @@ def main() -> int:
     e = mensajes.get("estado_dron", {})
     revisa(e.get("armado") is True and e.get("estado") == "ARMADO" and e.get("modo") == "banco",
            "estado_dron armado/estado/modo")
-    revisa(e.get("motivo") == 'no "nivelado" \\ x', "estado_dron motivo escapado")
-    revisa(len(e.get("acciones", [])) == 13 and "probar_motor" in e["acciones"] and "cero_altura" in e["acciones"],
-           "estado_dron 13 acciones (con cero_altura)")
+    revisa(e.get("motivo") == "no 'nivelado' ' x", "estado_dron motivo saneado: comillas y barras -> ' (R3F-09)")
+    revisa(e.get("arranque") == "00000000", "estado_dron.arranque (R3F-06; en la PC 0)")
+    revisa(len(e.get("acciones", [])) == 15 and "probar_motor" in e["acciones"] and "cero_altura" in e["acciones"]
+           and "iniciar_mision" in e["acciones"] and "abortar_mision" in e["acciones"],
+           "estado_dron 15 acciones (con cero_altura, iniciar_mision y abortar_mision)")
+    revisa(e.get("max_mensaje") == 4096, "estado_dron declara max_mensaje 4096 (contrato mapa §7.4)")
     revisa(e.get("sensores") == ["acelerometer_gyroscope", "batery", "barometer", "gps", "lidar_distance"],
            "estado_dron anuncia los 3 sensores")
     e0 = mensajes.get("estado_dron_sin_sensores", {})
-    revisa(len(e0.get("acciones", [])) == 12 and e0.get("sensores") == ["acelerometer_gyroscope", "batery"],
-           "estado_dron sin sensores: 12 acciones")
+    revisa(len(e0.get("acciones", [])) == 14 and e0.get("sensores") == ["acelerometer_gyroscope", "batery"],
+           "estado_dron sin sensores: 14 acciones")
     revisa(mensajes.get("estado_dron_motivo_lleno", {}).get("motivo") == "a" * 47, "motivo sin '\\0' se corta a 47")
+    so = mensajes.get("estado_dron_sin_ota", {})
+    revisa("ota" not in so.get("acciones", ["ota"]) and len(so.get("acciones", [])) == 14,
+           "L5-13: sin TLS no se anuncia ota (14 acciones)")
+    mi = mensajes.get("mision_iniciada", {})
+    revisa(mi.get("tipo") == "mision" and mi.get("evento") == "iniciada" and mi.get("mission_number") == 41
+           and mi.get("mision") == "inundado" and mi.get("total") == 50, "evento iniciada con mission_number (§7.3)")
+    mr = mensajes.get("mision_rechazada", {})
+    revisa(mr.get("evento") == "rechazada" and mr.get("mission_number") == 8 and "mision" not in mr
+           and mr.get("motivo") == 'waypoint 1: "lejos"', "evento rechazada con mission_number y motivo escapado")
+    revisa("mission_number" not in mensajes.get("mision_rechazada_sin_numero", {"mission_number": 1}),
+           "rechazo sin mission_number legible: no se inventa uno")
+    ao = mensajes.get("aviso_ota", {})
+    revisa(ao == {"tipo": "ota", "estado": "descargando", "version": "0.1.8", "version_actual": "0.1.7",
+                  "porcentaje": 40}, "L5-11: aviso ota con la forma de siempre")
+    ad = mensajes.get("aviso_ota_detalle", {})
+    revisa(ad.get("detalle") == 'downgrade: "x" \\ y' and ad.get("version") == '0."1' and "porcentaje" not in ad,
+           "L5-11: aviso ota escapa comillas y barras")
     p = mensajes.get("pid_ok", {})
     revisa(set(p.get("pid", {})) == {"alabeo", "cabeceo", "guinada", "nivel_alabeo", "nivel_cabeceo"}
            and p.get("guardado") is True and p.get("error") is None, "pid forma §2.3")

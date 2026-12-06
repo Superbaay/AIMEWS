@@ -235,11 +235,23 @@ uint16_t empuje_a_us(const tabla_empuje_t *tabla, int motor, float empuje)
 void mezclador_mezclar(const entrada_mezcla_t *entrada, const tabla_empuje_t *tabla, float ralenti,
                        salida_mezcla_t *salida)
 {
+    mezclador_mezclar_aire(entrada, tabla, ralenti, false, salida);
+}
+
+void mezclador_mezclar_aire(const entrada_mezcla_t *entrada, const tabla_empuje_t *tabla, float ralenti,
+                            bool en_vuelo, salida_mezcla_t *salida)
+{
     ralenti = acotar(ralenti, 0.0f, 1.0f);
     float potencia = acotar(entrada->potencia, -1.0f, 1.0f);
     salida->saturado = false;
 
-    if (potencia <= 0.0f) {
+    /* "Airmode" limitado (L6-04): si el dron YA despegó (en_vuelo) y el piloto lleva el
+     * acelerador a 0 para bajar, quitar las correcciones lo dejaría caer sin control de
+     * actitud. En vuelo se sigue mezclando con base = ralentí (abajo, potencia 0 ->
+     * base = ralentí y la corrección sube los motores que hagan falta). Sin ralentí
+     * (desarmado/banco) no hay airmode: 0 es 0. */
+    if (potencia <= 0.0f && en_vuelo && ralenti > 0.0f) potencia = 0.0f;
+    else if (potencia <= 0.0f) {
         /* Acelerador en 0: todos al ralentí, SIN correcciones. Con el dron en el
          * suelo las correcciones no sirven (no puede girar) y harían que los motores
          * aceleren de forma desigual sin que nadie lo pida. Con ralentí 0 (desarmado

@@ -22,6 +22,7 @@
  */
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "driver/i2c_master.h"
 #include "esp_err.h"
@@ -125,6 +126,18 @@ void ms5611_calc(const uint16_t prom[8], ms5611_variant_t variant, uint32_t d1, 
                  ms5611_data_t *out);
 /* CRC4 de la PROM (algoritmo AN520). Devuelve el CRC calculado (0..15). */
 uint8_t ms5611_crc4(const uint16_t prom[8]);
+/* PROM aceptable: CRC4 correcto (ESP_ERR_INVALID_CRC) y C1..C6 distintos de 0x0000 y 0xFFFF
+ * (ESP_ERR_INVALID_RESPONSE: una PROM toda en 0 pasa el CRC). */
+esp_err_t ms5611_prom_check(const uint16_t prom[8]);
+/* Presión creíble para el dron: MS5611_P_MIN_PA..MS5611_P_MAX_PA. */
+#define MS5611_P_MIN_PA 30000
+#define MS5611_P_MAX_PA 120000
+bool ms5611_pressure_plausible(int32_t pressure_pa);
+/* Espera tras N errores I2C seguidos: 0, 10, 20, 40 ... hasta 500 ms (no girar sin dormir). */
+uint32_t ms5611_backoff_ms(uint32_t errores_seguidos);
+/* Recuperación tras errores seguidos: reset del chip + PROM; reset_bus = true además libera
+ * el bus (9 pulsos de SCL). El bus es COMPARTIDO con el IMU: reset_bus solo desarmado. */
+esp_err_t ms5611_recover(ms5611_handle_t dev, bool reset_bus);
 
 /* --- Utilidades de altitud (atmósfera estándar ISA) ---------------------- */
 /* Altitud en m sobre el nivel donde la presión vale ref_pa.

@@ -279,6 +279,55 @@ static void prueba_estimador_inicio(void)
     REVISAR_CERCA(e.ajuste.r_medida, 3.0f, 0.0f);
 }
 
+/* R6F-05: guiñada con el dron inclinado. Ángulos de Euler constantes (cabeceo 10°, alabeo 0)
+ * girando el rumbo a 60 °/s: el giro del CUERPO tiene p = -ψ' sin θ (≈ -10 °/s) aunque el alabeo no
+ * cambie. Sin acoplar la guiñada, integrar p en el alabeo lo arrastraba; con la cinemática de Euler
+ * se queda en su sitio (y la R adaptativa no deja que el acelerómetro lo "arregle" a la fuerza). */
+static void prueba_guinada_acoplada(void)
+{
+    estimador_t e;
+    estimador_iniciar(&e, NULL);
+    const float cab = 10.0f, psi_p = 60.0f;
+    muestra_imu_t m;
+    m.acel_g = gravedad_frd(0.0f, cab, 1.0f);
+    m.giro_dps = (vec3_t){ -psi_p * sinf(cab * G2R), 0.0f, psi_p * cosf(cab * G2R) };
+    for (int i = 0; i < 10000; i++) estimador_paso(&e, &m, DT);
+    actitud_t s;
+    estimador_kalman(&e, &s);
+    printf("  guiñada 60 °/s con cabeceo 10°: alabeo %.2f°, cabeceo %.2f° (factor R %.0f)\n", (double)s.alabeo,
+           (double)s.cabeceo, (double)e.factor_r);
+    REVISAR(fabsf(s.alabeo) < 1.0f);
+    REVISAR(fabsf(s.cabeceo - cab) < 1.0f);
+}
+
+/* R6F-05: aceleración horizontal sostenida. Un multirrotor inclinado 15° que acelera mide solo el
+ * empuje, a lo largo de su eje: f = (0, 0, -1/cos 15°) en el cuerpo; el "ángulo del acelerómetro"
+ * dice 0° (nivelado). Con la R adaptativa (|f| = 1.035 g) el Kalman se queda más cerca de los 15°
+ * reales que sin ella (en el círculo del arnés r6, con giro sostenido, el error baja de ~44° a ~5°). */
+static float error_tras_acelerar(const kalman_ajuste_t *aj)
+{
+    estimador_t e;
+    estimador_iniciar(&e, aj);
+    muestra_imu_t m = { .acel_g = gravedad_frd(0.0f, -15.0f, 1.0f), .giro_dps = { 0.0f, 0.0f, 0.0f } };
+    for (int i = 0; i < 5000; i++) estimador_paso(&e, &m, DT);   /* quieto 5 s en el ángulo real: P estable */
+    m.acel_g = (vec3_t){ 0.0f, 0.0f, -1.0f / cosf(15.0f * G2R) };
+    for (int i = 0; i < 2000; i++) estimador_paso(&e, &m, DT);
+    actitud_t s;
+    estimador_kalman(&e, &s);
+    return fabsf(s.cabeceo - (-15.0f));
+}
+
+static void prueba_aceleracion_sostenida(void)
+{
+    kalman_ajuste_t sin = KALMAN_AJUSTE_DEFECTO;
+    sin.acel_tol_g = 0.0f;
+    sin.giro_ref_dps = 0.0f;
+    float err_sin = error_tras_acelerar(&sin), err_con = error_tras_acelerar(NULL);
+    printf("  2 s acelerando inclinado 15°: error %.1f° sin adaptar, %.1f° con la R adaptativa\n", (double)err_sin, (double)err_con);
+    REVISAR(err_sin > 10.0f);           /* sin adaptar, sigue al acelerómetro (el problema de R6F-05) */
+    REVISAR(err_con < 0.7f * err_sin);   /* (solo por |f|; con giro sostenido, círculo, baja mucho más) */
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) {
@@ -292,6 +341,8 @@ int main(int argc, char **argv)
     CORRER(prueba_kalman_giro_con_sesgo);
     CORRER(prueba_quieto_no_deriva);
     CORRER(prueba_estimador_inicio);
+    CORRER(prueba_guinada_acoplada);
+    CORRER(prueba_aceleracion_sostenida);
     if (archivo_csv) fclose(archivo_csv);
     return resultado_pruebas();
 }

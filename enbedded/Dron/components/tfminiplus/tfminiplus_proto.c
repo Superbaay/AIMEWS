@@ -108,3 +108,39 @@ void tfminiplus_parser_feed(tfminiplus_parser_t *p, const uint8_t *data, size_t 
         }
     }
 }
+
+/* ---- Mediana (L7-04) ---- */
+
+void tfminiplus_mediana_reiniciar(tfminiplus_mediana_t *m)
+{
+    m->n = 0;
+    m->siguiente = 0;
+}
+
+void tfminiplus_mediana_agregar(tfminiplus_mediana_t *m, uint16_t valor)
+{
+    if (m->siguiente < 0 || m->siguiente >= TFMINIPLUS_MEDIANA_N) m->siguiente = 0;
+    m->muestras[m->siguiente] = valor;
+    m->siguiente = (m->siguiente + 1) % TFMINIPLUS_MEDIANA_N;
+    if (m->n < TFMINIPLUS_MEDIANA_N) m->n++;
+}
+
+uint16_t tfminiplus_mediana_valor(const tfminiplus_mediana_t *m)
+{
+    int n = m->n;
+    if (n <= 0) return 0;
+    if (n > TFMINIPLUS_MEDIANA_N) n = TFMINIPLUS_MEDIANA_N;
+    /* Las n ÚLTIMAS agregadas: hacia atrás desde "siguiente" (no muestras[0..n-1]). */
+    uint16_t orden[TFMINIPLUS_MEDIANA_N];
+    for (int k = 0; k < n; k++) {
+        int idx = (m->siguiente - 1 - k + 2 * TFMINIPLUS_MEDIANA_N) % TFMINIPLUS_MEDIANA_N;
+        uint16_t v = m->muestras[idx];
+        int j = k;
+        while (j > 0 && orden[j - 1] > v) {   /* inserción: son 5 números */
+            orden[j] = orden[j - 1];
+            j--;
+        }
+        orden[j] = v;
+    }
+    return orden[n / 2];
+}

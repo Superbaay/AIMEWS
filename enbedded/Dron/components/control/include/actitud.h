@@ -42,6 +42,10 @@ typedef struct {
     vec3_t giro_filtrado;               /* p, q, r tras el paso bajo del estimador (lo usa el PID) */
     bool iniciado;
     bool ultima_corregida;              /* el último paso usó el acelerómetro (|f| en rango) */
+    vec3_t f_lp;                        /* R6F-05: f filtrada (su módulo da el desvío de 1 g) */
+    vec3_t w_lp;                        /* R6F-05: giro filtrado igual (la vibración no cuenta como giro) */
+    float giro_lp;                      /* R6F-05: módulo del giro filtrado (giro sostenido) */
+    float factor_r;                     /* R6F-05: último factor de la R adaptativa (diagnóstico) */
 } estimador_t;
 
 void estimador_iniciar(estimador_t *e, const kalman_ajuste_t *ajuste);

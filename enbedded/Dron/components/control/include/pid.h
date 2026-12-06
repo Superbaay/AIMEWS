@@ -23,12 +23,13 @@ typedef struct {
 
 void pid_iniciar(pid_ctrl_t *p, ganancias_pid_t g, float limite_integral, float limite_salida,
                  float corte_derivada_hz);
-void pid_fijar_ganancias(pid_ctrl_t *p, ganancias_pid_t g);   /* no reinicia la integral */
+void pid_fijar_ganancias(pid_ctrl_t *p, ganancias_pid_t g);   /* no reinicia la integral (salvo ki = 0: la borra) */
 void pid_reset(pid_ctrl_t *p);                                /* integral y derivada a 0 */
 /* salida = kp*e + I - kd*d(medida)/dt;  e = consigna - medida.
  * integral_en_cero = true: la integral se pone (y se mantiene) en 0 (acelerador en mínimo).
  * Anti-windup: la integral se limita a ±limite_integral y no crece si la salida satura
- * en la misma dirección del error. */
+ * en la misma dirección del error.
+ * consigna, medida o dt no finitos (NaN/inf): devuelve 0 y NO toca el estado. */
 float pid_paso(pid_ctrl_t *p, float consigna, float medida, float dt, bool integral_en_cero);
 
 /* Rango válido de ganancias para un eje (contratos.h: PID_*_MAX; nivel_* solo kp). */

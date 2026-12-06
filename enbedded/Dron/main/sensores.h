@@ -24,6 +24,7 @@ typedef struct {
     float altura_m;             // relativa al punto de arranque (o al último cero_altura)
     float hz;
     uint32_t errores_i2c;
+    bool tomando_cero;          // cero_altura en curso (~1.3 s): no se arma (R3F-12)
 } estado_barometro_t;
 
 typedef struct {

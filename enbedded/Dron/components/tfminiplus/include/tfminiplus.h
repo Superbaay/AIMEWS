@@ -138,6 +138,18 @@ typedef struct {
     uint32_t junk;  // bytes descartados
 } tfminiplus_parser_t;
 
+/* Mediana de las últimas TFMINIPLUS_MEDIANA_N medidas válidas (búfer circular). Siempre usa
+ * SOLO las medidas agregadas desde el último reinicio (L7-04: antes, al "olvidar" el filtro
+ * no se reiniciaba el índice y la mediana mezclaba distancias viejas). */
+#define TFMINIPLUS_MEDIANA_N 5
+typedef struct {
+    uint16_t muestras[TFMINIPLUS_MEDIANA_N];
+    int n, siguiente;
+} tfminiplus_mediana_t;
+void tfminiplus_mediana_reiniciar(tfminiplus_mediana_t *m);
+void tfminiplus_mediana_agregar(tfminiplus_mediana_t *m, uint16_t valor);
+uint16_t tfminiplus_mediana_valor(const tfminiplus_mediana_t *m);   /* 0 si está vacía */
+
 typedef void (*tfminiplus_frame_cb_t)(const uint8_t *frame, size_t len, void *arg);
 void tfminiplus_parser_reset(tfminiplus_parser_t *p);
 void tfminiplus_parser_feed(tfminiplus_parser_t *p, const uint8_t *data, size_t len, tfminiplus_frame_cb_t cb,

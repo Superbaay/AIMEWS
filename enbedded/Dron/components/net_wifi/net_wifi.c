@@ -78,8 +78,9 @@ static void intentar(void)
     esp_err_t err = (s_num_redes > 1) ? esp_wifi_scan_start(NULL, false) : esp_wifi_connect();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "%s falló: %s", s_num_redes > 1 ? "escaneo" : "esp_wifi_connect", esp_err_to_name(err));
-        // Un escaneo fallido no genera DISCONNECTED: hay que reprogramarlo a mano.
-        if (s_num_redes > 1) schedule_retry();
+        // Ni un escaneo ni un esp_wifi_connect fallidos generan DISCONNECTED: sin
+        // reprogramar a mano el WiFi quedaría parado para siempre (auditoría R1 L5-14).
+        schedule_retry();
     }
 }
 
@@ -110,23 +111,22 @@ static void al_terminar_escaneo(void)
         return;
     }
     ESP_LOGI(TAG, "Red elegida: \"%s\" (%d dBm)", s_redes[mejor].ssid, mejor_rssi);
-    cargar_red(&s_redes[mejor]);
-    esp_wifi_connect();
+    esp_err_t err = cargar_red(&s_redes[mejor]);
+    if (err == ESP_OK) err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        // Sin DISCONNECTED de por medio nadie más reintentaría (auditoría R1 L5-14).
+        ESP_LOGW(TAG, "conectar a \"%s\" falló: %s", s_redes[mejor].ssid, esp_err_to_name(err));
+        schedule_retry();
+    }
 }
 
 /** Callback del temporizador: intenta conectar de nuevo. */
 static void retry_timer_cb(void *arg)
 {
     (void)arg;
-    if (s_num_redes > 1) {
-        intentar();
-        return;
-    }
-    esp_err_t err = esp_wifi_connect();
-    if (err != ESP_OK) {
-        // No es grave: llegará otro evento DISCONNECTED y se reprogramará.
-        ESP_LOGW(TAG, "esp_wifi_connect falló: %s", esp_err_to_name(err));
-    }
+    // intentar() reprograma el siguiente intento si esp_wifi_connect/escaneo falla:
+    // un connect rechazado NO genera DISCONNECTED (auditoría R1 L5-14).
+    intentar();
 }
 
 /** Programa el siguiente intento duplicando la espera (backoff exponencial). */

@@ -26,6 +26,7 @@ struct neo6m_dev {
     int uart;
     uint32_t baud;
     uint16_t idle_ms;
+    uint16_t rate_ms;            // periodo de medida conocido (0 = el del GPS, se supone 1000 ms)
     TaskHandle_t task;
     volatile bool stop;
     SemaphoreHandle_t lock;      // protege pub, cb
@@ -48,8 +49,9 @@ struct neo6m_dev {
     // Esperas de comandos UBX
     volatile bool wait_ack, wait_poll;
     uint8_t wait_cls, wait_id;
-    uint8_t *poll_buf;
+    uint8_t *poll_buf;           // protegido por lock (la tarea lectora copia ahí)
     size_t poll_max, poll_len;
+    bool poll_truncated;
 };
 
 /* ------------------------------------------------------------------------ */
@@ -67,6 +69,9 @@ static void handle_line(struct neo6m_dev *d)
         d->cur.nmea_ok++;
         d->nmea_since_pub = true;
     }
+    // L7-12: hora del último RMC (el que dice "posición válida"): al publicar, una
+    // posición sin RMC reciente deja de ser válida.
+    if (r == ESP_OK && strncmp(d->line + 3, "RMC", 3) == 0) d->cur.rmc_us = esp_timer_get_time();
 }
 
 static void handle_ubx(struct neo6m_dev *d)
@@ -77,11 +82,14 @@ static void handle_ubx(struct neo6m_dev *d)
         xEventGroupSetBits(d->ev, d->ubx_id == 0x01 ? EV_ACK : EV_NAK);
         return;
     }
-    if (d->wait_poll && d->ubx_cls == d->wait_cls && d->ubx_id == d->wait_id) {
-        d->poll_len = d->ubx_len;
-        memcpy(d->poll_buf, d->ubx_buf, d->ubx_len < d->poll_max ? d->ubx_len : d->poll_max);
+    // L7-10: comprobar la espera y copiar bajo el MISMO candado con el que neo6m_ubx_poll
+    // la cierra: si el poll ya expiró, poll_buf (quizá la pila de quien llamó) no se toca.
+    xSemaphoreTake(d->lock, portMAX_DELAY);
+    if (d->wait_poll && d->poll_buf && d->ubx_cls == d->wait_cls && d->ubx_id == d->wait_id) {
+        d->poll_len = neo6m_ubx_copy(d->poll_buf, d->poll_max, d->ubx_buf, d->ubx_len, &d->poll_truncated);
         xEventGroupSetBits(d->ev, EV_POLL);
     }
+    xSemaphoreGive(d->lock);
 }
 
 static void ck_add(struct neo6m_dev *d, uint8_t c)
@@ -151,6 +159,10 @@ static void publish(struct neo6m_dev *d)
     void *arg;
     d->cur.update_us = esp_timer_get_time();
     d->cur.epochs++;
+    // Sin RMC en ~2 periodos (checksum malo, frases cortadas a 9600 baud) la posición es
+    // vieja: no se publica como válida (L7-12).
+    int64_t periodo_us = (int64_t)(d->rate_ms ? d->rate_ms : 1000) * 1000;
+    neo6m_epoch_close(&d->cur, d->cur.update_us, 2 * periodo_us + (int64_t)d->idle_ms * 1000);
     xSemaphoreTake(d->lock, portMAX_DELAY);
     d->pub = d->cur;
     copia = d->cur;
@@ -373,20 +385,28 @@ esp_err_t neo6m_ubx_poll(neo6m_handle_t d, uint8_t cls, uint8_t id, uint8_t *res
 {
     ESP_RETURN_ON_FALSE(d && resp, ESP_ERR_INVALID_ARG, TAG, "argumento nulo");
     xSemaphoreTake(d->cmd_lock, portMAX_DELAY);
+    xSemaphoreTake(d->lock, portMAX_DELAY);
     d->wait_cls = cls;
     d->wait_id = id;
     d->poll_buf = resp;
     d->poll_max = max;
     d->poll_len = 0;
+    d->poll_truncated = false;
     xEventGroupClearBits(d->ev, EV_POLL);
     d->wait_poll = true;
+    xSemaphoreGive(d->lock);
     esp_err_t ret = write_frame(d, cls, id, NULL, 0);
     if (ret == ESP_OK) {
         EventBits_t b = xEventGroupWaitBits(d->ev, EV_POLL, pdTRUE, pdTRUE, timeout);
         ret = (b & EV_POLL) ? ESP_OK : ESP_ERR_TIMEOUT;
     }
+    xSemaphoreTake(d->lock, portMAX_DELAY);
     d->wait_poll = false;
-    if (resp_len) *resp_len = d->poll_len;
+    d->poll_buf = NULL;
+    size_t n = d->poll_len;   // ya acotado a max por neo6m_ubx_copy
+    if (d->poll_truncated) ESP_LOGW(TAG, "UBX %02X-%02X: respuesta truncada a %u B", cls, id, (unsigned)max);
+    xSemaphoreGive(d->lock);
+    if (resp_len) *resp_len = n;
     xSemaphoreGive(d->cmd_lock);
     return ret;
 }
@@ -426,7 +446,9 @@ esp_err_t neo6m_set_rate(neo6m_handle_t d, uint16_t period_ms)
                  (unsigned long)d->baud, period_ms);
     // CFG-RATE (06 08): measRate, navRate = 1, timeRef = 1 (hora GPS).
     uint8_t p[6] = {(uint8_t)(period_ms & 0xFF), (uint8_t)(period_ms >> 8), 1, 0, 1, 0};
-    return neo6m_ubx_send(d, 0x06, 0x08, p, sizeof(p), true);
+    esp_err_t r = neo6m_ubx_send(d, 0x06, 0x08, p, sizeof(p), true);
+    if (r == ESP_OK) d->rate_ms = period_ms;
+    return r;
 }
 
 esp_err_t neo6m_set_nmea(neo6m_handle_t d, neo6m_nmea_t msg, bool enable)

@@ -94,6 +94,31 @@ void ms5611_calc(const uint16_t c[8], ms5611_variant_t variant, uint32_t d1, uin
     out->pressure_hpa = p / 100.0f;
 }
 
+esp_err_t ms5611_prom_check(const uint16_t prom[8])
+{
+    if (ms5611_crc4(prom) != (prom[7] & 0x0F)) return ESP_ERR_INVALID_CRC;
+    /* L7-05: una PROM toda en 0 pasa el CRC4 (da 0). Un chip que contesta ACK pero lee
+     * ceros (brown-out, SDA arrastrado) o unos daría P = 0 o absurda: se rechaza. */
+    for (int i = 1; i <= 6; i++) {
+        if (prom[i] == 0x0000 || prom[i] == 0xFFFF) return ESP_ERR_INVALID_RESPONSE;
+    }
+    return ESP_OK;
+}
+
+bool ms5611_pressure_plausible(int32_t pressure_pa)
+{
+    /* 300..1200 hPa: de ~9 km de altura a una mina profunda. Fuera de eso es un dato roto. */
+    return pressure_pa >= MS5611_P_MIN_PA && pressure_pa <= MS5611_P_MAX_PA;
+}
+
+uint32_t ms5611_backoff_ms(uint32_t errores_seguidos)
+{
+    if (errores_seguidos == 0) return 0;
+    uint32_t ms = 10;
+    for (uint32_t i = 1; i < errores_seguidos && ms < 500; i++) ms *= 2;
+    return ms > 500 ? 500 : ms;
+}
+
 float ms5611_altitude_m(float pressure_pa, float ref_pa)
 {
     // Fórmula barométrica ISA: h = 44330 · (1 − (p/p0)^(1/5.255))
@@ -139,12 +164,13 @@ static esp_err_t read_prom(ms5611_handle_t dev)
                             TAG, "lectura PROM[%d]", i);
         dev->prom[i] = (uint16_t)((b[0] << 8) | b[1]);
     }
-    uint8_t crc = ms5611_crc4(dev->prom);
-    if (crc != (dev->prom[7] & 0x0F)) {
-        ESP_LOGE(TAG, "CRC PROM incorrecto: calculado %u, leído %u", crc, dev->prom[7] & 0x0F);
-        return ESP_ERR_INVALID_CRC;
+    esp_err_t r = ms5611_prom_check(dev->prom);
+    if (r == ESP_ERR_INVALID_CRC) {
+        ESP_LOGE(TAG, "CRC PROM incorrecto: calculado %u, leído %u", ms5611_crc4(dev->prom), dev->prom[7] & 0x0F);
+    } else if (r != ESP_OK) {
+        ESP_LOGE(TAG, "PROM inválida (C1..C6 en 0 o 0xFFFF): ¿chip dañado o bus con ruido?");
     }
-    return ESP_OK;
+    return r;
 }
 
 esp_err_t ms5611_reset(ms5611_handle_t dev)
@@ -209,6 +235,11 @@ esp_err_t ms5611_init(const ms5611_config_t *cfg, ms5611_handle_t *out)
         dev->variant = d.pressure_pa < 54000 ? MS5611_VARIANT_MS5607 : MS5611_VARIANT_MS5611;
         ESP_LOGI(TAG, "autodetección: fórmula 5611 da %.2f hPa -> MS56%s", d.pressure_hpa,
                  dev->variant == MS5611_VARIANT_MS5607 ? "07" : "11");
+        // L7-05: con la variante elegida la presión tiene que ser creíble; si no, el chip
+        // (o la PROM) no está bien y es mejor fallar que publicar alturas absurdas.
+        ms5611_calc(dev->prom, dev->variant, d1, d2, &d);
+        ESP_GOTO_ON_FALSE(ms5611_pressure_plausible(d.pressure_pa), ESP_ERR_INVALID_RESPONSE, fail, TAG,
+                          "presión no creíble tras autodetección: %ld Pa", (long)d.pressure_pa);
     }
 
     ESP_LOGI(TAG, "MS56%s en 0x%02X, C1..C6 = %u %u %u %u %u %u",
@@ -220,6 +251,15 @@ esp_err_t ms5611_init(const ms5611_config_t *cfg, ms5611_handle_t *out)
 fail:
     ms5611_deinit(dev);
     return ret;
+}
+
+esp_err_t ms5611_recover(ms5611_handle_t dev, bool reset_bus)
+{
+    ESP_RETURN_ON_FALSE(dev, ESP_ERR_INVALID_ARG, TAG, "handle nulo");
+    // El bus es compartido con el IMU: solo se reinicia si quien llama lo permite (dron
+    // desarmado). El reset del chip recarga la PROM y la vuelve a comprobar.
+    if (reset_bus && dev->bus) i2c_master_bus_reset(dev->bus);
+    return ms5611_reset(dev);
 }
 
 esp_err_t ms5611_deinit(ms5611_handle_t dev)
@@ -263,9 +303,13 @@ esp_err_t ms5611_fetch(ms5611_handle_t dev, uint32_t *adc)
     uint8_t cmd = CMD_ADC_READ, b[3];
     ESP_RETURN_ON_ERROR(i2c_master_transmit_receive(dev->i2c, &cmd, 1, b, 3, I2C_TIMEOUT_MS), TAG,
                         "leer ADC");
-    *adc = ((uint32_t)b[0] << 16) | ((uint32_t)b[1] << 8) | b[2];
+    uint32_t v = ((uint32_t)b[0] << 16) | ((uint32_t)b[1] << 8) | b[2];
     // 0 = conversión no terminada (o comando interrumpido): el chip no da otra pista.
-    return *adc ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+    // L7-03: *adc solo se escribe con una lectura BUENA (antes se escribía 0 y la tarea
+    // compensaba la presión con D2 = 0: -555 °C y presión negativa).
+    if (v == 0) return ESP_ERR_INVALID_RESPONSE;
+    *adc = v;
+    return ESP_OK;
 }
 
 static esp_err_t convert(ms5611_handle_t dev, ms5611_channel_t ch, uint32_t *adc)

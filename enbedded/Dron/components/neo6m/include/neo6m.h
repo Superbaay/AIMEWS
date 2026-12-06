@@ -78,6 +78,7 @@ typedef struct {
     uint8_t month, day, hour, minute, second;  // UTC
     uint16_t millis;
     int64_t update_us;   // esp_timer_get_time() al publicar la época
+    int64_t rmc_us;      // esp_timer_get_time() del último RMC recibido (0 = ninguno)
     uint32_t epochs;     // épocas publicadas
     uint32_t nmea_ok;    // frases con checksum correcto
     uint32_t nmea_bad;   // frases con checksum incorrecto (ruido, baudios mal)
@@ -135,6 +136,7 @@ esp_err_t neo6m_get_version(neo6m_handle_t dev, char *sw, size_t sw_len, char *h
 esp_err_t neo6m_ubx_send(neo6m_handle_t dev, uint8_t cls, uint8_t id, const void *payload, uint16_t len,
                          bool wait_ack);
 /* Envía una consulta (payload vacío) y copia la respuesta con el mismo cls/id. */
+/* *resp_len = bytes COPIADOS en resp (<= max); si la respuesta era más larga se trunca. */
 esp_err_t neo6m_ubx_poll(neo6m_handle_t dev, uint8_t cls, uint8_t id, uint8_t *resp, size_t max,
                          size_t *resp_len, TickType_t timeout);
 
@@ -143,6 +145,12 @@ bool neo6m_nmea_checksum_ok(const char *line);
 /* Aplica una frase NMEA completa ("$GPRMC,...*6A") sobre *d.
  * ESP_OK, ESP_ERR_INVALID_CRC, ESP_ERR_NOT_SUPPORTED (tipo no usado), ESP_ERR_INVALID_ARG. */
 esp_err_t neo6m_nmea_parse(neo6m_data_t *d, const char *line);
+/* Copia una respuesta UBX en un búfer de max bytes: devuelve lo COPIADO (nunca > max) y
+ * *truncated = true si la trama era más larga. */
+size_t neo6m_ubx_copy(uint8_t *dst, size_t max, const uint8_t *src, size_t len, bool *truncated);
+/* Cierre de época: si el último RMC (d->rmc_us) tiene más de max_age_us, valid = false y
+ * quality = 0 (no se publica una posición vieja como actual). */
+void neo6m_epoch_close(neo6m_data_t *d, int64_t now_us, int64_t max_age_us);
 /* Arma una trama UBX (sync + cabecera + payload + checksum). Devuelve su
  * longitud o 0 si no cabe en out. */
 size_t neo6m_ubx_frame(uint8_t cls, uint8_t id, const void *payload, uint16_t len, uint8_t *out,

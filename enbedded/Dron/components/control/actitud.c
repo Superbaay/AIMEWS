@@ -11,10 +11,11 @@
  *
  * Convenciones (marco FRD, signos, unidades): contratos.h §1 y §2.
  *
- * Simplificación consciente: se integra p en el alabeo y q en el cabeceo sin la
- * cinemática completa de Euler (dphi/dt = p + (q sin phi + r cos phi) tan theta).
- * Con ángulos pequeños (|ángulo| < ~20°, vuelo estabilizado) el error es chico y
- * el acelerómetro lo corrige; para acrobacias haría falta un estimador 3D.
+ * R6F-05: la predicción usa la cinemática de Euler (dφ/dt = p + (q sinφ + r cosφ) tanθ,
+ * dθ/dt = q cosφ − r sinφ): con guiñada e inclinación, la guiñada pasa al alabeo y al cabeceo.
+ * Y la confianza en el acelerómetro baja cuando |f| se aleja de 1 g o hay giro sostenido
+ * (kalman_ajuste_t.acel_tol_g / giro_ref_dps): en vuelo sostenido el acelerómetro de un
+ * multirrotor mide casi solo el empuje (apunta al eje del cuerpo), no la gravedad.
  */
 #include <math.h>
 #include <string.h>
@@ -190,6 +191,10 @@ void estimador_paso(estimador_t *e, const muestra_imu_t *m, float dt)
         e->guinada = 0.0f;
         e->giro_filtrado = m->giro_dps;
         e->ultima_corregida = confiable;
+        e->f_lp = m->acel_g;
+        e->w_lp = m->giro_dps;
+        e->giro_lp = 0.0f;
+        e->factor_r = 1.0f;
         e->iniciado = true;
         return;
     }
@@ -197,9 +202,51 @@ void estimador_paso(estimador_t *e, const muestra_imu_t *m, float dt)
 
     const vec3_t *w = &m->giro_dps;
 
-    /* 1) Kalman (lo que usa el PID). */
-    kalman_paso(&e->alabeo, &e->ajuste, w->x, alabeo_acel, confiable, dt);
-    kalman_paso(&e->cabeceo, &e->ajuste, w->y, cabeceo_acel, confiable, dt);
+    /* R6F-05: desvío de 1 g (f filtrada: la vibración no cuenta) y giro sostenido. */
+    {
+        float af = dt / (KALMAN_TAU_F_S + dt);
+        e->f_lp.x += af * (m->acel_g.x - e->f_lp.x);
+        e->f_lp.y += af * (m->acel_g.y - e->f_lp.y);
+        e->f_lp.z += af * (m->acel_g.z - e->f_lp.z);
+        e->w_lp.x += af * (w->x - e->w_lp.x);
+        e->w_lp.y += af * (w->y - e->w_lp.y);
+        e->w_lp.z += af * (w->z - e->w_lp.z);
+        float wm = sqrtf(e->w_lp.x * e->w_lp.x + e->w_lp.y * e->w_lp.y + e->w_lp.z * e->w_lp.z);
+        if (isfinite(wm)) e->giro_lp += (wm - e->giro_lp) * (dt / (KALMAN_TAU_GIRO_S + dt));
+    }
+    kalman_ajuste_t aj = e->ajuste;
+    {
+        float factor = 1.0f;
+        if (aj.acel_tol_g > 0.0f) {
+            float fm = sqrtf(e->f_lp.x * e->f_lp.x + e->f_lp.y * e->f_lp.y + e->f_lp.z * e->f_lp.z);
+            float d = (fm - 1.0f) / aj.acel_tol_g;
+            if (isfinite(d)) factor += d * d;
+        }
+        if (aj.giro_ref_dps > 0.0f) {
+            float g = e->giro_lp / aj.giro_ref_dps;
+            if (isfinite(g)) factor += g * g;
+        }
+        if (!(factor <= KALMAN_FACTOR_R_MAX)) factor = KALMAN_FACTOR_R_MAX;
+        e->factor_r = factor;
+        aj.r_medida *= factor;
+    }
+
+    /* 1) Kalman (lo que usa el PID), con la cinemática de Euler: las tasas de los ángulos
+     * salen de p, q, r (sin sesgo) y de la actitud estimada. kalman_paso resta el sesgo de su
+     * eje, así que se le pasa la tasa más ese sesgo. */
+    {
+        const float d2r = PI_F / 180.0f;
+        float fi = e->alabeo.angulo * d2r, th = e->cabeceo.angulo * d2r;
+        float sf = sinf(fi), cf = cosf(fi), tt = tanf(th);
+        if (tt > KALMAN_TAN_MAX) tt = KALMAN_TAN_MAX;
+        if (tt < -KALMAN_TAN_MAX) tt = -KALMAN_TAN_MAX;
+        float p = w->x - e->alabeo.sesgo, q = w->y - e->cabeceo.sesgo, r = w->z;
+        float dfi = p + (q * sf + r * cf) * tt;
+        float dth = q * cf - r * sf;
+        if (!isfinite(dfi) || !isfinite(dth)) { dfi = p; dth = q; }
+        kalman_paso(&e->alabeo, &aj, dfi + e->alabeo.sesgo, alabeo_acel, confiable, dt);
+        kalman_paso(&e->cabeceo, &aj, dth + e->cabeceo.sesgo, cabeceo_acel, confiable, dt);
+    }
 
     /* 2) Complementario, igual que tarea_imu.c pero en FRD. La mezcla se escribe
      * como θ + (1 − alfa)·envolver(θ_acel − θ), que es lo mismo que

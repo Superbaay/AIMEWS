@@ -10,7 +10,7 @@ endif()
 
 # Versión del firmware: viaja dentro del .bin (esp_app_desc_t). La API la lee al
 # subir el archivo para OTA y el dron la reporta en estado_dron. Súbela en cada OTA.
-set(PROJECT_VER "0.1.6")
+set(PROJECT_VER "0.1.7")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(Dron_v1m)

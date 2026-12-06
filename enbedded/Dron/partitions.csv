@@ -8,3 +8,7 @@ otadata,   data, ota,     0xf000,   0x2000
 phy_init,  data, phy,     0x11000,  0x1000
 ota_0,     app,  ota_0,   0x20000,  4M
 ota_1,     app,  ota_1,   ,         4M
+# Credenciales WiFi/máquina FUERA del .bin de OTA (auditoría R1 L5-07, PROTOCOLO.md §6).
+# Al final de la tabla: no mueve nada de lo anterior. Se graba por USB una sola vez;
+# si no existe (tabla vieja), el firmware usa las de Kconfig.
+cred,      data, nvs,     0x820000, 0x6000

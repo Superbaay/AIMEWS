@@ -15,6 +15,13 @@ extern "C" {
 void mezclador_mezclar(const entrada_mezcla_t *entrada, const tabla_empuje_t *tabla, float ralenti,
                        salida_mezcla_t *salida);
 
+/* Igual, con "airmode" limitado (L6-04): en_vuelo = true (el dron ya despegó desde el armado)
+ * y potencia <= 0 con ralenti > 0 -> base = ralentí PERO con las correcciones de actitud (no
+ * se cae sin estabilización al bajar el acelerador a 0 en el aire). en_vuelo = false es
+ * exactamente mezclador_mezclar. */
+void mezclador_mezclar_aire(const entrada_mezcla_t *entrada, const tabla_empuje_t *tabla, float ralenti,
+                            bool en_vuelo, salida_mezcla_t *salida);
+
 /* Empuje pedido 0..1 -> pulso del motor (contratos.h: linealización). tabla NULL o no
  * válida = mapeo lineal. Resultado SIEMPRE en [ESC_US_PARADO, ESC_US_MAXIMO]. */
 uint16_t empuje_a_us(const tabla_empuje_t *tabla, int motor, float empuje);
