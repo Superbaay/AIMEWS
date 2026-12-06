@@ -4,15 +4,28 @@ Rondas independientes: app R1–R10, firmware real R1–R7. La última de cada u
 Informes completos (scratchpad de la sesión, temporal): auditoria_r10_app.md, auditoria_r7_firmware.md.
 
 ## App (R10)
-Corregidos: R10A-01 (/salud con caché de 2 s y una consulta a la vez), R10A-08 (enteros gigantes).
-Pendientes:
-- R10A-02 MEDIO: enbedded/tools/calibrar_motores_camara.py valida DESARMADO/banco con la telemetría de otro dron.
-- R10A-03 BAJO: un "pid" del firmware con un eje null se descarta entero (drone_ws_rt.py ~666).
-- R10A-04 BAJO: credenciales_dron.py generar falla si SAMATI_CRED_DIR está en otra unidad (os.replace desde %TEMP%).
-- R10A-05 BAJO: dos subidas de evidencia simultáneas: una se pierde y deja archivo huérfano.
-- R10A-06 BAJO: token de Telegram con "\r" al final aparece en GET /alerts (solo si se copió mal).
-- R10A-07 BAJO: el lanzador abre el túnel a una API de prueba en :8001 que no cambió SAMATI_DB_NOMBRE.
-- R10A-09 BAJO: mensaje "ota" y version del dron sin validar → /ota/status y /ota/deploy dan 500.
+Todos corregidos (sin pendientes de la app):
+- R10A-01: /salud con caché de 2 s y una consulta a la vez.
+- R10A-02: calibrar_motores_camara.py solo usa telemetría y eventos de la máquina elegida; sin telemetría reciente
+  (≤ 3 s), DESARMADA y en banco de ESE dron no manda probar_motor (se revisa antes de cada motor).
+- R10A-03: el "pid" del dron se limpia eje por eje: eje conocido en null se reenvía como null (el panel conserva la
+  pestaña), ejes desconocidos/inválidos se quitan, "error" llega como texto ≤ 200; sin ejes y sin error se descarta.
+- R10A-04: credenciales_dron.py generar arma el binario en una carpeta temporal dentro de la carpeta privada.
+- R10A-05: evidencia con actualización atómica ($set [] solo si es null y luego $push); si falla, se borra el archivo.
+- R10A-06: tokens/secretos recortados; token de Telegram validado (<id>:<clave>, si no, Telegram apagado);
+  _limpiar_error tapa repr/URL-encoding del secreto y cualquier /bot…; GET /alerts, /missions/{n}, PATCH de alerta y
+  POST /notificar solo devuelven el tipo de error.
+- R10A-07: el lanzador marca "conflicto" una API con SAMATI_* de prueba (aunque no cambie SAMATI_DB_NOMBRE) y no abre
+  el túnel si en :5500 no corre servidor_sitio.py.
+- R10A-08: enteros gigantes.
+- R10A-09: "ota" del dron por lista blanca (estado/version/version_actual ≤ 32, porcentaje 0..100, detalle/error ≤ 200);
+  version del estado_dron solo texto ≤ 32; version_tupla acotada (4 partes de ≤ 6 cifras). /ota/status y /ota/deploy
+  ya no dan 500.
+- Notas menores: rotar --maquina X sobre el archivo de Y guarda la contraseña de Y en maq_pass_anteriores (nuevo
+  'recuperar --maquina Y'); decodeURIComponent con try en sitio_web/main.js; lecturas obj[clave] con Object.hasOwn
+  (Control_dron, ota, user_settings); cambiar_ejes_pid compara con los ejes filtrados.
+Pruebas: API/tests/test_auditoria_r10.py, test_auditoria_r10_herramientas.py, sitio_web/pruebas/r10_correcciones.test.mjs,
+lanzador_aimews/pruebas_lanzador.py (r10a07_*).
 
 ## Firmware real (R7, enbedded/Dron)
 - R7F-01 MEDIO: baro congelado con ruido mínimo o puerto tapado pasa como "sano".

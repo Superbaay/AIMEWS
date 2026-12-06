@@ -269,7 +269,7 @@ function iniciar_ota() {
   function pintar_progreso(estado, porcentaje = null) {
     progreso_ota.hidden = false;
     progreso_ota.classList.toggle('esta_error', estado === 'error');
-    progreso_ota_estado.textContent = textos_estado_ota[estado] ?? estado;
+    progreso_ota_estado.textContent = (Object.hasOwn(textos_estado_ota, estado) ? textos_estado_ota[estado] : null) ?? estado;
     if (es_numero(porcentaje)) {
       progreso_ota_porcentaje.textContent = `${porcentaje} %`;
       progreso_ota_relleno.style.width = `${porcentaje}%`;

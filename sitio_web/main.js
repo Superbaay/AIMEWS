@@ -79,10 +79,16 @@ const prefijo_fragmento_sesion = '#sesion=';
 let token_en_memoria = null;
 
 if (location.hash.startsWith(prefijo_fragmento_sesion)) {
-  const token_fragmento = decodeURIComponent(location.hash.slice(prefijo_fragmento_sesion.length));
+  // Un escape % mal formado (#sesion=%E0) lanzaba URIError antes de borrar el fragmento y rompía main.js (nota R10)
+  let token_fragmento = null;
+  try {
+    token_fragmento = decodeURIComponent(location.hash.slice(prefijo_fragmento_sesion.length));
+  } catch {
+    token_fragmento = null;
+  }
   // El fragmento se borra de la barra siempre, se acepte o no
   history.replaceState(null, '', location.pathname + location.search);
-  if (aceptar_fragmento_sesion({ referrer: document.referrer, origen: location.origin, almacen_disponible: almacen_sesion_disponible() })) {
+  if (token_fragmento && aceptar_fragmento_sesion({ referrer: document.referrer, origen: location.origin, almacen_disponible: almacen_sesion_disponible() })) {
     token_en_memoria = token_fragmento;
     // Recarga o navegación posterior en modo memoria: sigue habiendo un fallo real de almacenamiento
     fallos_almacen = ['sin almacenamiento (sesión recibida por el enlace)'];

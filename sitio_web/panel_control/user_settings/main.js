@@ -16,7 +16,7 @@ const rango_maximo = rango_por_rol[rol_administrador];
 
 // Un rol desconocido (por ejemplo "admin") vale 0
 function rango_de(rol) {
-  return rango_por_rol[rol] ?? 0;
+  return Object.hasOwn(rango_por_rol, rol) ? rango_por_rol[rol] : 0;
 }
 
 function puede_ver(rol_propio, rol_objetivo) {
@@ -29,7 +29,7 @@ function puede_gestionar(rol_propio, rol_objetivo) {
 }
 
 function puede_asignar(rol_propio, rol) {
-  if (!(rol in rango_por_rol)) return false;
+  if (!Object.hasOwn(rango_por_rol, rol)) return false;
   const rango_propio = rango_de(rol_propio);
   return rango_propio === rango_maximo || rango_por_rol[rol] < rango_propio;
 }

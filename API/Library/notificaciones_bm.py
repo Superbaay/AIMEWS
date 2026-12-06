@@ -26,6 +26,7 @@ import json
 import logging
 import math
 import os
+import re
 import smtplib
 import ssl
 import threading
@@ -113,18 +114,41 @@ def _desde_archivo(archivo: dict, entorno) -> dict:
         puerto = 587
     return {
         "smtp": {
-            "host": env("SAMATI_SMTP_HOST") or smtp.get("host") or "",
+            "host": _limpio(env("SAMATI_SMTP_HOST") or smtp.get("host")),
             "puerto": puerto,
-            "usuario": env("SAMATI_SMTP_USUARIO") or smtp.get("usuario") or "",
-            "clave": env("SAMATI_SMTP_CLAVE") or smtp.get("clave") or "",
-            "de": env("SAMATI_SMTP_DE") or smtp.get("de") or "",
+            "usuario": _limpio(env("SAMATI_SMTP_USUARIO") or smtp.get("usuario")),
+            #La clave puede llevar espacios por dentro (contraseñas de aplicación); solo se quitan saltos de
+            #línea, tabuladores y espacios de los extremos (un CRLF pegado al copiarla, R10A-06)
+            "clave": _limpio(env("SAMATI_SMTP_CLAVE") or smtp.get("clave")),
+            "de": _limpio(env("SAMATI_SMTP_DE") or smtp.get("de")),
             "para": [p for p in para if isinstance(p, str) and "@" in p],
         },
         "telegram": {
-            "token": env("SAMATI_TELEGRAM_TOKEN") or tele.get("token") or "",
-            "chat_id": str(env("SAMATI_TELEGRAM_CHAT_ID") or tele.get("chat_id") or ""),
+            "token": _token_telegram(env("SAMATI_TELEGRAM_TOKEN") or tele.get("token")),
+            "chat_id": _limpio(str(env("SAMATI_TELEGRAM_CHAT_ID") or tele.get("chat_id") or "")),
         },
     }
+
+
+#Token de bot de Telegram: "<id numérico>:<letras, números, _ y ->" (R10A-06)
+patron_token_telegram = re.compile(r"\d{1,20}:[A-Za-z0-9_-]{1,200}")
+
+
+def _limpio(valor) -> str:
+    """Texto sin espacios ni saltos de línea en los extremos ("" si no es texto)."""
+    return valor.strip() if isinstance(valor, str) else ""
+
+
+def _token_telegram(valor) -> str:
+    """R10A-06: el token se recorta y se valida al cargarlo. Uno copiado con un CR/LF final viajaba en la URL, Python
+    la escribía escapada en el error y _limpiar_error no la encontraba: el token completo quedaba en Mongo y en
+    GET /alerts. Un token con otra forma apaga Telegram (se avisa en el log sin mostrarlo)."""
+    token = _limpio(valor)
+    if token and not patron_token_telegram.fullmatch(token):
+        registro.warning("El token de Telegram no tiene la forma <id>:<clave> (¿espacios o saltos de línea dentro?): "
+                         "Telegram queda apagado")
+        return ""
+    return token
 
 
 def canales_activos(config: dict | None = None) -> list[str]:
@@ -175,12 +199,45 @@ def armar_mensaje(alerta: dict) -> tuple[str, str]:
 
 
 def _limpiar_error(error: Exception, config: dict) -> str:
-    """Texto del error sin secretos (el token del bot va dentro de la URL de Telegram)."""
+    """Texto del error sin secretos (el token del bot va dentro de la URL de Telegram). R10A-06: también se tapan
+    la forma escapada (repr) y la codificada en URL del secreto, y cualquier /bot<...> de una URL."""
     texto = f"{type(error).__name__}: {error}"
     for secreto in (config["telegram"]["token"], config["smtp"]["clave"]):
         if secreto:
-            texto = texto.replace(secreto, "***")
+            for forma in {secreto, repr(secreto)[1:-1], urllib.parse.quote(secreto, safe=""),
+                          urllib.parse.quote(secreto)}:
+                if forma:
+                    texto = texto.replace(forma, "***")
+    texto = re.sub(r"/bot[^/\s'\"]*", "/bot***", texto)
     return texto[:300]
+
+
+def error_publico(texto) -> str | None:
+    """R10A-06: lo que ven los paneles (GET /alerts y compañía) del error de un canal: solo el tipo de excepción
+    ("InvalidURL", "SMTPAuthenticationError"), nunca el texto crudo. El detalle (ya sin secretos) queda en el log."""
+    if not isinstance(texto, str) or not texto:
+        return None
+    tipo = re.match(r"[A-Za-z_][A-Za-z0-9_.]{0,60}", texto)
+    return tipo.group(0) if tipo else "error"
+
+
+def notificacion_publica(estado):
+    """Copia del estado de notificación con los errores de cada canal reducidos a error_publico."""
+    if not isinstance(estado, dict):
+        return estado
+    canales = estado.get("canales")
+    if not isinstance(canales, dict):
+        return dict(estado)
+    return {**estado, "canales": {canal: ({**datos, "error": error_publico(datos.get("error"))}
+                                          if isinstance(datos, dict) else datos)
+                                  for canal, datos in canales.items()}}
+
+
+def alerta_publica(alerta):
+    """Alerta lista para responder a un panel: su "notificacion" sin el texto de los errores (R10A-06)."""
+    if isinstance(alerta, dict) and "notificacion" in alerta:
+        return {**alerta, "notificacion": notificacion_publica(alerta["notificacion"])}
+    return alerta
 
 
 def enviar_correo(config: dict, asunto: str, cuerpo: str):

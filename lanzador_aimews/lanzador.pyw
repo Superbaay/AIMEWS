@@ -365,28 +365,64 @@ def entorno_limpio(base: dict | None = None) -> dict:
             if not k.upper().startswith("SAMATI_") or k.upper().startswith(variables_samati_permitidas)}
 
 
+#Variables de las herramientas de la PC (calibrar_motores_camara, credenciales_dron): la API no las lee
+variables_samati_inocuas = ("SAMATI_TOKEN", "SAMATI_API_URL", "SAMATI_CRED_DIR")
+
+
+def variables_ajenas(entorno: dict) -> list[str]:
+    """R10A-07: SAMATI_* que la API real nunca tiene (el mismo criterio que entorno_limpio). Una API externa en :8001
+    con SAMATI_SECRET_KEY_FILE, SAMATI_MONGO_URL, SAMATI_OTA_KEY_FILE... de prueba no es la real aunque no cambie
+    SAMATI_DB_NOMBRE. SAMATI_DB_NOMBRE=SAMATI (la real) sí se acepta."""
+    ajenas = []
+    for k, v in entorno.items():
+        clave = k.upper()
+        if not clave.startswith("SAMATI_") or clave.startswith(variables_samati_permitidas) \
+                or clave in variables_samati_inocuas:
+            continue
+        if clave == "SAMATI_DB_NOMBRE" and v == servicio_api_base_real:
+            continue
+        ajenas.append(k)
+    return sorted(ajenas)
+
+
+servicio_api_base_real = "SAMATI"
+
+
 class servicio_api(servicio_proceso):
     """La API real (base SAMATI) en el 8001, que el túnel publica como api.superbaay.dev. Si en el
     8001 corre una API con OTRA base (p. ej. la de prueba del simulador, SAMATI_sim_e2e) es un
     conflicto: el túnel la expondría a internet, así que no se inicia ni se mantiene el túnel (L8-01)."""
 
-    base_real = "SAMATI"
+    base_real = servicio_api_base_real
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.base_externa = None
+        self.ajenas: list[str] = []         # SAMATI_* de prueba de la API en el puerto (R10A-07)
 
     def estado_externo(self):
         try:
-            self.base_externa = psutil.Process(self.pid_externo).environ().get("SAMATI_DB_NOMBRE", self.base_real)
+            entorno = psutil.Process(self.pid_externo).environ()
+            self.base_externa = entorno.get("SAMATI_DB_NOMBRE", self.base_real)
+            self.ajenas = variables_ajenas(entorno)
         except psutil.Error:
-            self.base_externa = None
+            self.base_externa, self.ajenas = None, []
         pid = self.pid_externo
-        if self.base_externa == self.base_real:
-            return ("externo", f"Fuera del lanzador · {self.programa_externo.removesuffix('.exe')} (PID {pid})")
         if self.base_externa is None:
             return ("conflicto", f"API de base desconocida en :8001 (PID {pid}) · túnel bloqueado")
-        return ("conflicto", f"API con base {self.base_externa} en :8001 · túnel bloqueado")
+        if self.base_externa != self.base_real:
+            return ("conflicto", f"API con base {self.base_externa} en :8001 · túnel bloqueado")
+        if self.ajenas:
+            return ("conflicto", f"API con variables de prueba ({', '.join(self.ajenas[:3])}) en :8001 · túnel bloqueado")
+        return ("externo", f"Fuera del lanzador · {self.programa_externo.removesuffix('.exe')} (PID {pid})")
+
+    def motivo_conflicto(self) -> str:
+        """Por qué la API del 8001 no es la real (para los mensajes del túnel)."""
+        if self.base_externa not in (None, self.base_real):
+            return f"usa la base «{self.base_externa}», no la real {self.base_real}"
+        if self.ajenas:
+            return f"tiene variables de prueba ({', '.join(self.ajenas)})"
+        return "no se pudo comprobar su base"
 
     def api_segura(self) -> bool:
         """True si lo que escucha en el 8001 es la API con la base real (o no hay nada). También revisa la
@@ -397,11 +433,14 @@ class servicio_api(servicio_proceso):
         if propio is None:
             return True
         try:
-            base = propio.environ().get("SAMATI_DB_NOMBRE", self.base_real)
+            entorno = propio.environ()
         except psutil.Error:
+            self.base_externa, self.ajenas = None, []
             return False
-        if base != self.base_real:
-            self.base_externa = base
+        base = entorno.get("SAMATI_DB_NOMBRE", self.base_real)
+        ajenas = variables_ajenas(entorno)
+        if base != self.base_real or ajenas:
+            self.base_externa, self.ajenas = base, ajenas
             return False
         return True
 
@@ -409,9 +448,26 @@ class servicio_api(servicio_proceso):
 class servicio_tunel(servicio_proceso):
     texto_iniciando = "Conectando con Cloudflare…"
 
-    def __init__(self, *args, api: servicio_api | None = None, **kwargs):
+    def __init__(self, *args, api: servicio_api | None = None, sitio: servicio_proceso | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.api = api
+        self.sitio = sitio
+
+    def sitio_ajeno(self) -> str | None:
+        """R10A-07: el túnel también publica el :5500 (superbaay.dev). Si ahí escucha algo que no es
+        servidor_sitio.py, el motivo; si es el sitio o no hay nada, None."""
+        if self.sitio is None or self.sitio.puerto is None:
+            return None
+        pid = pids_escuchando().get(self.sitio.puerto)
+        if not pid:
+            return None
+        try:
+            linea = psutil.Process(pid).cmdline()
+        except psutil.Error:
+            return f"no se pudo revisar el proceso del puerto {self.sitio.puerto} (PID {pid})"
+        if self.sitio.marcas and tiene_marcas(linea, self.sitio.marcas):
+            return None
+        return f"en el puerto {self.sitio.puerto} no corre servidor_sitio.py (PID {pid})"
 
     def listo(self, propio, escuchando) -> bool:
         try:
@@ -424,9 +480,12 @@ class servicio_tunel(servicio_proceso):
         if self.api is not None:
             self.api.calcular_estado(pids_escuchando(), [])
             if not self.api.api_segura():
-                raise RuntimeError("No se abre el túnel: en el puerto 8001 hay una API que no usa la base "
-                                   f"SAMATI ({self.api.base_externa or 'desconocida'}, PID {self.api.pid_externo or 'del lanzador'}). "
+                raise RuntimeError("No se abre el túnel: la API del puerto 8001 (PID "
+                                   f"{self.api.pid_externo or 'del lanzador'}) no es la real: {self.api.motivo_conflicto()}. "
                                    "El túnel la publicaría en api.superbaay.dev. Ciérrala primero.")
+        motivo = self.sitio_ajeno()
+        if motivo:
+            raise RuntimeError(f"No se abre el túnel: {motivo}. El túnel lo publicaría en superbaay.dev.")
         super().iniciar()
 
 
@@ -550,18 +609,20 @@ class lanzador(tk.Tk):
                               "--log-config", str(carpeta_lanzador / "uvicorn_log.json")],
                              cwd=api, puerto=8001, url="http://127.0.0.1:8001/docs",
                              marcas=("uvicorn", "main:app", "8001"))
+        servicio_de_sitio = servicio_proceso("sitio", "Sitio web", "servidor_sitio.py · sitio_web · 127.0.0.1:5500",
+                                             [python_consola, "-u", str(raiz / "servidor_sitio.py"),
+                                              str(raiz / "sitio_web"), "5500"],
+                                             cwd=raiz, puerto=5500, url="http://127.0.0.1:5500",
+                                             marcas=("servidor_sitio.py", "5500"))
         self.servicios = [
             servicio_mongo(),
             servicio_de_api,
-            servicio_proceso("sitio", "Sitio web", "servidor_sitio.py · sitio_web · 127.0.0.1:5500",
-                             [python_consola, "-u", str(raiz / "servidor_sitio.py"), str(raiz / "sitio_web"), "5500"],
-                             cwd=raiz, puerto=5500, url="http://127.0.0.1:5500",
-                             marcas=("servidor_sitio.py", "5500")),
+            servicio_de_sitio,
             servicio_tunel("tunel", "Túnel de Cloudflare", "cloudflared · samati_web.yml · api.superbaay.dev",
                            [cloudflared_exe, "tunnel", "--config", str(config_tunel),
                             "--metrics", f"127.0.0.1:{puerto_metricas_tunel}", "run"],
                            cwd=raiz, url="https://api.superbaay.dev", marca="samati_web.yml",
-                           api=servicio_de_api),
+                           api=servicio_de_api, sitio=servicio_de_sitio),
         ]
         self.por_clave = {s.clave: s for s in self.servicios}
 
@@ -726,8 +787,8 @@ class lanzador(tk.Tk):
             tunel.detener()
         except Exception as error:
             registrar_error(type(error), error, error.__traceback__)
-        self.cola.put(("_error", f"Se detuvo el túnel: en el puerto 8001 hay una API con la base "
-                                 f"«{api.base_externa or '?'}» (PID {api.pid_externo}), no la real."))
+        self.cola.put(("_error", f"Se detuvo el túnel: la API del puerto 8001 (PID {api.pid_externo}) "
+                                 f"{api.motivo_conflicto()}."))
 
     def refrescar(self):
         for s in self.servicios:

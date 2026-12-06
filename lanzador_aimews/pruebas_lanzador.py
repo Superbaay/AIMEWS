@@ -5,7 +5,8 @@ ni el túnel real: los servicios se crean con puertos libres y los logs van a un
 
 Cubre: clasificar_evento (TODO resuelto), L8-01 (API con otra base en el puerto de la API =
 "conflicto" y el túnel no arranca), L8-08 (un solo lanzamiento, .pid atómico), L8-11 (no cierra
-procesos ajenos ni PID reutilizados), L8-15 y L8-16.
+procesos ajenos ni PID reutilizados), L8-15 y L8-16, R10A-07 (API con variables SAMATI_* de prueba sin
+SAMATI_DB_NOMBRE, y otro programa en el puerto del sitio: el túnel no se abre).
 """
 import importlib.machinery
 import importlib.util
@@ -275,6 +276,86 @@ def r7a20_api_propia_con_otra_base_bloquea_el_tunel():
         tunel.detener()
         api.detener()
         limpiar_marca()
+
+
+def _escuchar_con(puerto: int, extra: dict, argumentos=()):
+    """Proceso que escucha en el puerto con esas variables SAMATI_* (y ninguna otra) y esos argumentos."""
+    entorno = {k: v for k, v in os.environ.items() if not k.upper().startswith("SAMATI_")}
+    entorno.update(extra)
+    codigo = (f"import socket, time; s = socket.socket(); s.bind(('127.0.0.1', {puerto})); s.listen(); "
+              f"time.sleep(30)  # {MARCA} r10")
+    proc = subprocess.Popen([sys.executable, "-c", codigo, *argumentos], env=entorno,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        _esperar_escucha(puerto)
+    except AssertionError:
+        proc.kill()
+        raise
+    return proc
+
+
+@prueba
+def r10a07_variables_ajenas():
+    v = L.variables_ajenas
+    assert v({"SAMATI_SECRET_KEY_FILE": "x", "SAMATI_SMTP_HOST": "h", "PATH": "p"}) == ["SAMATI_SECRET_KEY_FILE"]
+    assert v({"SAMATI_DB_NOMBRE": "SAMATI", "SAMATI_TELEGRAM_TOKEN": "t", "SAMATI_TOKEN": "t"}) == []
+    assert v({"SAMATI_DB_NOMBRE": "SAMATI_sim_e2e", "samati_mongo_url": "m"}) == ["SAMATI_DB_NOMBRE", "samati_mongo_url"]
+
+
+@prueba
+def r10a07_api_con_claves_de_prueba_sin_db_nombre_bloquea_el_tunel():
+    """R10A-07: una API en el puerto con SAMATI_SECRET_KEY_FILE/SAMATI_MONGO_URL de prueba y SIN SAMATI_DB_NOMBRE
+    antes se veía como "externo" y el túnel la publicaba."""
+    puerto = puerto_libre()
+    proc = _escuchar_con(puerto, {"SAMATI_SECRET_KEY_FILE": str(temporal / "clave_prueba.txt"),
+                                  "SAMATI_MONGO_URL": "mongodb://127.0.0.1:27999"})
+    try:
+        api = L.servicio_api("api", "API", "", ["x"], cwd=str(temporal), puerto=puerto,
+                             marcas=("uvicorn", "main:app", str(puerto)))
+        api.calcular_estado(L.pids_escuchando(), [])
+        assert api.estado[0] == "conflicto" and not api.api_segura(), api.estado
+        tunel = L.servicio_tunel("tunel", "Túnel", "", ["no_debe_correr.exe"], cwd=str(temporal),
+                                 marca=MARCA + "_tunel", api=api)
+        try:
+            tunel.iniciar()
+            raise AssertionError("el túnel arrancó con una API de prueba")
+        except RuntimeError as error:
+            assert "SAMATI_SECRET_KEY_FILE" in str(error) and "SAMATI_MONGO_URL" in str(error), error
+        assert tunel.popen is None
+    finally:
+        proc.kill()
+    proc = _escuchar_con(puerto, {"SAMATI_DB_NOMBRE": "SAMATI", "SAMATI_SMTP_HOST": "smtp.ejemplo"})
+    try:
+        api.calcular_estado(L.pids_escuchando(), [])
+        assert api.estado[0] == "externo" and api.api_segura(), api.estado
+    finally:
+        proc.kill()
+
+
+@prueba
+def r10a07_tunel_no_abre_si_el_sitio_no_es_servidor_sitio():
+    puerto = puerto_libre()
+    sitio = L.servicio_proceso("sitio", "Sitio", "", ["x"], cwd=str(temporal), puerto=puerto,
+                               marcas=("servidor_sitio.py", str(puerto)))
+    tunel = L.servicio_tunel("tunel", "Túnel", "", ["no_debe_correr.exe"], cwd=str(temporal),
+                             marca=MARCA + "_tunel", sitio=sitio)
+    assert tunel.sitio_ajeno() is None                         # nada escuchando: el lanzador lo arrancará
+    proc = _escuchar_con(puerto, {}, ("otro_servidor.py", str(puerto)))
+    try:
+        try:
+            tunel.iniciar()
+            raise AssertionError("el túnel arrancó con otro programa en el puerto del sitio")
+        except RuntimeError as error:
+            assert "servidor_sitio.py" in str(error) and str(puerto) in str(error), error
+        assert tunel.popen is None
+    finally:
+        proc.kill()
+    time.sleep(0.3)
+    proc = _escuchar_con(puerto, {}, ("servidor_sitio.py", str(puerto)))
+    try:
+        assert tunel.sitio_ajeno() is None
+    finally:
+        proc.kill()
 
 
 fallas = [r for r in resultados if r[1] != "ok"]

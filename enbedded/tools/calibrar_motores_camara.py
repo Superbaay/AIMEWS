@@ -167,6 +167,7 @@ class panel:
         self.ws = connect(url, open_timeout=10)
         self.maquina = maquina
         self.vuelo = None
+        self.vuelo_t = None             # time.monotonic() del último estado de ESTA máquina
         self.respuestas = []
         self.motores_vistos = []        # (t, motores_us) durante la prueba
         self.cerrado = None             # motivo si el WebSocket se cerró o falló (L8-14)
@@ -180,11 +181,22 @@ class panel:
                     msg = json.loads(texto)
                 except ValueError:
                     continue
+                if not isinstance(msg, dict):
+                    continue
                 if msg.get("message") == "Unauthorized":
                     print("La API rechazó el token: corre --login otra vez")
-                vuelo = buscar(msg, "motores_us")
+                #R10A-02: la API manda la telemetría y los eventos de TODOS los drones a todos los paneles. Solo
+                #cuenta lo de la máquina elegida: antes DESARMADO/banco se revisaba con el estado de otro dron y
+                #probar_motor le llegaba a uno armado. La respuesta de la API a este panel no lleva "machine"
+                origen = msg.get("machine")
+                if origen is not None and origen != self.maquina:
+                    continue
+                if origen is None and msg.get("tipo") != "comando":
+                    continue
+                vuelo = buscar(msg, "motores_us") if origen == self.maquina else None
                 if vuelo is not None:
                     self.vuelo = vuelo
+                    self.vuelo_t = time.monotonic()
                     self.motores_vistos.append((time.monotonic(), list(vuelo["motores_us"])))
                 if msg.get("tipo") == "comando":
                     self.respuestas.append(msg)
@@ -200,6 +212,20 @@ class panel:
         while self.vuelo is None and time.monotonic() < fin:
             time.sleep(0.1)
         return self.vuelo
+
+    def en_banco(self, max_edad_s=3.0) -> str | None:
+        """None si el último estado de la máquina elegida es reciente, DESARMADO y en modo banco; si no, el motivo
+        (R10A-02: sin telemetría de ESE dron no se manda probar_motor)."""
+        vuelo, t = self.vuelo, self.vuelo_t
+        if not isinstance(vuelo, dict) or t is None:
+            return f"no llega telemetría de {self.maquina}"
+        if time.monotonic() - t > max_edad_s:
+            return f"la telemetría de {self.maquina} tiene {time.monotonic() - t:.1f} s"
+        if vuelo.get("estado") != "DESARMADO":
+            return f"{self.maquina} está {vuelo.get('estado')}: tiene que estar DESARMADO"
+        if vuelo.get("modo") != "banco":
+            return f"{self.maquina} no está en modo banco ({vuelo.get('modo')})"
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -334,7 +360,7 @@ def main():
         p = panel(args.api, token, maquina)
         vuelo = p.esperar_estado()
         if vuelo is None:
-            sys.exit("El dron no manda telemetría: ¿está conectado?")
+            sys.exit(f"El dron {maquina} no manda telemetría: ¿está conectado? (no se manda ningún comando)")
         if vuelo.get("estado") != "DESARMADO":
             sys.exit(f"El dron está {vuelo.get('estado')}: tiene que estar DESARMADO")
         if vuelo.get("modo") != "banco":
@@ -354,6 +380,9 @@ def main():
             for m, us in pruebas:
                 if p.cerrado:
                     sys.exit(f"Prueba abortada: {p.cerrado}")
+                motivo = p.en_banco()
+                if motivo:
+                    sys.exit(f"Prueba abortada antes de M{m}: {motivo}")
                 print(f"  M{m} ({posiciones[m]}) a {us} us…", flush=True)
                 p.motores_vistos.clear()
                 t_cmd = time.monotonic() - t_video0

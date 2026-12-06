@@ -128,13 +128,20 @@ async def confirmar_si_es_usuario(request: Request, token: dict, password_actual
 
 def version_tupla(texto) -> tuple[int, ...] | None:
     """"1.2.3", "v0.3", "0.3.0-dirty" -> (1, 2, 3), (0, 3), (0, 3, 0). None si no empieza con números
-    (por ejemplo "SIM-0.3" del simulador): entonces no se puede comparar."""
-    if not isinstance(texto, str):
+    (por ejemplo "SIM-0.3" del simulador): entonces no se puede comparar.
+    R10A-09: hasta 4 partes de hasta 6 cifras y texto de hasta 32 caracteres; una "version" de 4400 cifras del
+    dron hacía que int() lanzara ValueError (500 en POST /ota/deploy)."""
+    if not isinstance(texto, str) or len(texto) > 32:
         return None
-    encontrado = re.match(r"\s*[vV]?(\d+(?:\.\d+)*)", texto)
+    encontrado = re.match(r"\s*[vV]?(\d{1,6}(?:\.\d{1,6}){0,3})(?![\d.]*\d)", texto)
     if not encontrado:
         return None
     return tuple(int(parte) for parte in encontrado.group(1).split("."))
+
+
+def version_texto(valor) -> str | None:
+    """La versión que reporta el dron, solo si es texto corto (R10A-09); si no, None."""
+    return valor if isinstance(valor, str) and len(valor) <= 32 else None
 
 
 def es_downgrade(nueva, actual) -> bool:
@@ -332,7 +339,7 @@ async def deploy_firmware(request: Request, body: deploy_request, token: dict = 
     if "ota" not in drone.actions:
         raise HTTPException(status.HTTP_409_CONFLICT, detail=f"Drone {body.machine} firmware does not support OTA")
     #Anti-downgrade (auditoría L3-09): volver a una versión con fallos ya corregidos pide "force"
-    version_actual = (drone.state or {}).get("version")
+    version_actual = version_texto((drone.state or {}).get("version"))
     if not body.force and es_downgrade(firmware.get("version"), version_actual):
         raise HTTPException(status.HTTP_409_CONFLICT,
                             detail=f"Downgrade: the drone runs {version_actual} and the firmware is "
@@ -393,5 +400,7 @@ def ota_status(machine: str, token: dict = Depends(verify_O5_or_ota_key)):
     drone = manager.drones.get(machine)
     if drone is None:
         return {"machine": machine, "connected": False, "version": None, "ota": None}
-    return {"machine": machine, "connected": True, "version": (drone.state or {}).get("version"),
-            "acciones": sorted(drone.actions), "ota": drone.last_ota}
+    #R10A-09: el "ota" ya llega limpio (drone_ws_rt.clean_ota); se copia por si acaso y la versión solo como texto
+    ota = drone.last_ota if isinstance(drone.last_ota, dict) else None
+    return {"machine": machine, "connected": True, "version": version_texto((drone.state or {}).get("version")),
+            "acciones": sorted(drone.actions), "ota": dict(ota) if ota else None}

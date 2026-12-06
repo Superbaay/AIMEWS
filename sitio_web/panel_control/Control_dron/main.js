@@ -532,7 +532,7 @@ function iniciar_control() {
           return;
         }
         const textos = { 'Machine not found': 'La máquina ya no existe en la API.', 'Role insuficiente': 'Tu rol no permite ver la cámara.' };
-        cambiar_estado_camara('error', textos[motivo] || motivo);
+        cambiar_estado_camara('error', (Object.hasOwn(textos, motivo) && textos[motivo]) || motivo);
         registrar(`Cámara rechazada: ${motivo}.`, 'error');
         return;
       }
@@ -935,7 +935,7 @@ function iniciar_control() {
 
   // estado = DESARMADO | ARMADO | FAILSAFE | ERROR (contratos.h NOMBRES_ESTADO_VUELO)
   function aplicar_estado_vuelo(estado) {
-    if (!nombres_estado_vuelo[estado]) return;
+    if (!Object.hasOwn(nombres_estado_vuelo, estado)) return;
     if (estado === 'ERROR' && estado_vuelo_reportado !== 'ERROR') {
       registrar('El dron entró en ERROR (IMU o lazo atrasado): motores parados, solo sale reiniciando.', 'error');
     }
@@ -1676,7 +1676,7 @@ function iniciar_control() {
     ejes_pid.forEach((eje) => {
       if (!Object.hasOwn(valores_pid, eje)) valores_pid[eje] = structuredClone(valores_pid_dron_base[eje] ?? { kp: 0, ki: 0, kd: 0 });
     });
-    if (!ejes.includes(eje_pid_actual)) eje_pid_actual = ejes[0];
+    if (!ejes_pid.includes(eje_pid_actual)) eje_pid_actual = ejes_pid[0];
     construir_pestanas_pid();
     document.getElementById('nota_pid').textContent = ejes.some((eje) => eje.startsWith('nivel_'))
       ? 'Ejes del dron: alabeo, cabeceo y guiñada son el lazo de velocidad (°/s); "nivel" es el lazo de ángulo y solo usa Kp. Sube las ganancias en pasos pequeños, con el dron sujeto.'
@@ -1789,8 +1789,12 @@ function iniciar_control() {
     const pid = mensaje.pid;
     // Solo ejes de la lista blanca (R9A-09): una clave "__proto__" del JSON del dron es propia del objeto, y usarla
     // como nombre de propiedad (valores_pid[eje]) llegaba a Object.prototype y a "Enviar PID"
-    const ejes_dron = Object.keys(pid).filter((eje) => eje_pid_conocido(eje) && pid[eje] && typeof pid[eje] === 'object'
-      && ganancias_pid.every((ganancia) => Object.hasOwn(pid[eje], ganancia) && es_numero(pid[eje][ganancia])));
+    // R10A-03: un eje en null es uno que el dron tiene pero cuyas ganancias no son finitas (la API lo reenvía así en vez
+    // de tirar el mensaje): la pestaña se conserva con los valores del panel y se avisa
+    const eje_valido = (eje) => pid[eje] && typeof pid[eje] === 'object'
+      && ganancias_pid.every((ganancia) => Object.hasOwn(pid[eje], ganancia) && es_numero(pid[eje][ganancia]));
+    const ejes_dron = Object.keys(pid).filter((eje) => eje_pid_conocido(eje) && (pid[eje] === null || eje_valido(eje)));
+    const ejes_sin_valor = ejes_dron.filter((eje) => pid[eje] === null);
     const distintos = ejes_dron.length !== ejes_pid.length || ejes_dron.some((eje) => !ejes_pid.includes(eje));
     if (ejes_dron.length && distintos) cambiar_ejes_pid(ejes_dron);
     const aplicados = structuredClone(valores_pid);
@@ -1800,6 +1804,9 @@ function iniciar_control() {
     valores_pid_enviados = aplicados;
     guardar_preferencia(clave_pid, valores_pid);
     pintar_pid();
+    if (ejes_sin_valor.length) {
+      registrar(`PID: el dron mandó ${ejes_sin_valor.map((eje) => nombres_ejes_pid[eje] ?? eje).join(', ')} sin valores válidos; se conservan los del panel.`, 'error');
+    }
     if (error) {
       mostrar_respuesta(respuesta_pid, `Error del dron: ${error}. No se aplicó ningún cambio.`, true);
       registrar(`PID rechazado por el dron: ${error}.`, 'error');

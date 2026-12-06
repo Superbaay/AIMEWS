@@ -244,6 +244,66 @@ def check_pid(pid) -> dict:
     return clean
 
 
+max_drone_text = 200                        # "error"/"detalle" del dron que se reenvían como texto
+max_version_text = 32                       # versiones de firmware ("0.3.0", "SIM-0.3")
+
+
+def short_text(value, limit: int = max_drone_text) -> str | None:
+    """Texto recortado a limit caracteres, o None si no es texto."""
+    return value[:limit] if isinstance(value, str) else None
+
+
+def check_drone_pid(message: dict) -> bool:
+    """R10A-03: el "pid" del dron se limpia eje por eje en vez de tirarse entero. Un eje conocido con kp/ki/kd en
+    null (la rama del firmware para ganancias no finitas, enlace_api.c armar_pid) se reenvía como null: el panel
+    conserva su pestaña con sus valores. Un eje desconocido o con otros valores inválidos se quita (R9A-09: nada de
+    "__proto__" ni de NaN en los paneles). "error" se reenvía como texto acotado. Devuelve False si no queda nada
+    útil (ningún eje y ningún error): entonces no se reenvía."""
+    pid = message.get("pid")
+    if not isinstance(pid, dict):
+        return False
+    clean = {}
+    for axis, gains in pid.items():
+        if not isinstance(axis, str) or axis not in pid_axes or not isinstance(gains, dict) \
+                or set(gains) != set(pid_gains):
+            continue
+        if all(is_number(gains[g]) for g in pid_gains):
+            clean[axis] = {g: gains[g] for g in pid_gains}
+        elif all(gains[g] is None for g in pid_gains):
+            clean[axis] = None
+    message["pid"] = clean
+    if "error" in message and message["error"] is not None:
+        message["error"] = short_text(message["error"]) or "error del dron sin texto"
+    if "guardado" in message and not isinstance(message["guardado"], bool):
+        del message["guardado"]
+    return bool(clean) or bool(message.get("error"))
+
+
+def version_text(value) -> str | None:
+    """Versión de firmware como texto de hasta max_version_text caracteres; otra cosa (o una más larga) es None:
+    recortada engañaría a la comparación anti-downgrade (R10A-09)."""
+    return value if isinstance(value, str) and len(value) <= max_version_text else None
+
+
+def clean_ota(message: dict) -> dict:
+    """R10A-09: copia por lista blanca del {"tipo": "ota"} del dron (enlace_armar_aviso_ota: estado, version,
+    version_actual, porcentaje, detalle). Lo que guarda GET /ota/status y lo que llega a los paneles es esto:
+    un "ota" con 1500 niveles de anidamiento daba 500 en /ota/status."""
+    clean = {"tipo": "ota", "machine": message.get("machine")}
+    for key in ("estado", "version", "version_actual"):
+        text = version_text(message.get(key))
+        if text is not None:
+            clean[key] = text
+    for key in ("detalle", "error"):
+        text = short_text(message.get(key))
+        if text is not None:
+            clean[key] = text
+    percent = message.get("porcentaje")
+    if is_number(percent) and 0 <= percent <= 100:
+        clean["porcentaje"] = percent
+    return clean
+
+
 def check_mision(mision, tipo_mision=None) -> dict:
     """Lo que el panel puede pedir en iniciar_mision (contrato "Geocerca en iniciar_mision"):
         {"plan_number": N, "tipo"?: "seco|inundado"}     plan guardado; sus waypoints los pone la API
@@ -667,16 +727,19 @@ class connection_manager:
             else:
                 drone.dropped += 1      # la alerta igual llega a los paneles; solo no se guarda otra foto
         if message["tipo"] == "pid":
-            #R9A-09: el "pid" del dron se revisa como el del panel (ejes de la lista blanca, ganancias finitas). Uno
-            #inválido no se reenvía: un dron con la credencial filtrada no mete claves arbitrarias en los paneles
-            try:
-                message["pid"] = check_pid(message.get("pid"))
-            except ValueError:
+            #R9A-09: solo ejes de la lista blanca con ganancias finitas; un dron con la credencial filtrada no mete
+            #claves arbitrarias en los paneles. R10A-03: un eje inválido se quita (o queda null si el firmware lo
+            #mandó en null), pero el resto y el "error" del dron sí llegan
+            if not check_drone_pid(message):
                 drone.dropped += 1
                 return
         if message["tipo"] == "ota":
+            message = clean_ota(message)
             drone.last_ota = message
         if message["tipo"] == "estado_dron":
+            #R10A-09: la versión solo como texto corto (POST /ota/deploy la compara con la del firmware)
+            if "version" in message:
+                message["version"] = version_text(message["version"])
             drone.state = message
             drone.actions = declared_actions(message.get("acciones"))
             drone.max_message = declared_max_message(message.get("max_mensaje"))

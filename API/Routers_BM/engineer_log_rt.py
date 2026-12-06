@@ -98,12 +98,21 @@ async def upload_evidence(request: Request, number: int, token: dict = Depends(s
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Engineer log not found")
     formulario, file = await leer_formulario(request, max_size + margen_multipart)
     try:
-        return await guardar_evidencia(number, log, file, token)
+        return await guardar_evidencia(number, file, token)
     finally:
         await formulario.close()
 
 
-async def guardar_evidencia(number: int, log: dict, file, token: dict):
+def agregar_evidencia(number: int, media: dict):
+    """R10A-05: atómico. Antes se leía evidence antes de recibir el archivo y, si era null, se hacía $set con una
+    lista de uno: dos subidas a la vez respondían 201 y solo quedaba una (la otra, huérfana en disco). Ahora una
+    evidencia null pasa a [] solo si sigue null, y luego siempre $push."""
+    engineer_log_collection.update_one({"number": number, "evidence": None}, {"$set": {"evidence": []}})
+    return engineer_log_collection.update_one(
+        {"number": number}, {"$push": {"evidence": media}, "$set": {"date_update": datetime.now(timezone.utc)}})
+
+
+async def guardar_evidencia(number: int, file, token: dict):
     #El tipo se lee de los primeros bytes; file.content_type y file.filename los envia el cliente y no son fiables
     head = await file.read(261)
     kind = filetype.guess(head)
@@ -130,13 +139,7 @@ async def guardar_evidencia(number: int, log: dict, file, token: dict):
             url_path=f"/engineer_log/files/{disk_name}",
             owner=token.get("name"),
         )
-        #$push falla si evidence es null (el BaseModel lo permite), en ese caso se crea la lista
-        if log.get("evidence") is None:
-            change = {"$set": {"evidence": [media.model_dump()]}}
-        else:
-            change = {"$push": {"evidence": media.model_dump()}}
-        change.setdefault("$set", {})["date_update"] = datetime.now(timezone.utc)
-        resultado = await asyncio.to_thread(engineer_log_collection.update_one, {"number": number}, change)
+        resultado = await asyncio.to_thread(agregar_evidencia, number, media.model_dump())
         #El registro se borró mientras subía el archivo: no se responde 201 con un archivo huérfano
         if resultado.matched_count != 1:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Engineer log not found")

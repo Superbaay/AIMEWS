@@ -78,7 +78,8 @@ def list_missions(machine: str | None = None, estado: str | None = None,
 def get_mission(number: int, token: dict = Depends(security_bm.verify_role_Depends_3)):
     mision = buscar_mision(number)
     mision["lecturas"] = lecturas_de(number)
-    mision["alertas"] = list(db.alerts.find({"mission_number": number}, sin_id).sort("number", 1))
+    mision["alertas"] = [notificaciones_bm.alerta_publica(a)
+                         for a in db.alerts.find({"mission_number": number}, sin_id).sort("number", 1)]
     return mapa_bm.limpiar_json(mision)
 
 
@@ -125,7 +126,9 @@ def list_alerts(estado: Literal["pendiente", "atendida", "descartada"] | None = 
         filtro["estado"] = estado
     if machine:
         filtro["machine"] = machine
-    return mapa_bm.limpiar_json(list(db.alerts.find(filtro, sin_id).sort("number", DESCENDING).limit(limit)))
+    #R10A-06: el error de cada canal de aviso solo como tipo (el texto crudo pudo llevar un secreto)
+    return mapa_bm.limpiar_json([notificaciones_bm.alerta_publica(a)
+                                 for a in db.alerts.find(filtro, sin_id).sort("number", DESCENDING).limit(limit)])
 
 
 @router.patch("/alerts/{number}")
@@ -137,7 +140,7 @@ def update_alert(number: int, cambio: alerta_cambio, token: dict = Depends(secur
     resultado = db.alerts.update_one({"number": number}, {"$set": cambios})
     if resultado.matched_count == 0:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Alert not found")
-    return db.alerts.find_one({"number": number}, sin_id)
+    return notificaciones_bm.alerta_publica(db.alerts.find_one({"number": number}, sin_id))
 
 
 #Protegida con token: el panel la pide con fetch y la muestra con un blob (un <img src> no manda Authorization)
@@ -171,7 +174,7 @@ def notify_alert(number: int, token: dict = Depends(security_bm.verify_role_Depe
                             detail=f"Demasiados reenvíos manuales ({notificaciones_bm.max_reenvios} cada "
                                    f"{espera // 60} min): espera",
                             headers={"Retry-After": str(espera)})
-    return mapa_bm.limpiar_json(estado)
+    return mapa_bm.limpiar_json(notificaciones_bm.notificacion_publica(estado))
 
 
 @router.get("/notificaciones/estado")

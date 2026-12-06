@@ -14,6 +14,8 @@ Documents/SAMATI/credenciales_dron/credenciales.json) y llegan al dron solo por 
                                              Con una rotación pendiente termina ESA (su máquina y su base)
     python credenciales_dron.py descartar-pendiente   olvida una rotación pendiente (pide escribir el nombre
                                              de la máquina o --confirmar MAQUINA)
+    python credenciales_dron.py recuperar --maquina Y   vuelve a la máquina Y (su contraseña quedó guardada
+                                             al rotar otra máquina sobre su archivo); no toca la base
     python credenciales_dron.py generar      arma cred.bin (nvs_partition_gen de ESP-IDF)
     python credenciales_dron.py grabar COMx  graba cred.bin en 0x820000 (la placa por USB); se niega si hay una
                                              rotación pendiente o si cred.bin no es de las credenciales actuales
@@ -164,7 +166,9 @@ def confirmar_maquina(pedida: str, del_archivo: str, args):
     """--maquina distinta de la de credenciales.json (R9A-01): solo con el nombre escrito otra vez. Antes se
     ignoraba --maquina y se rotaba en silencio la máquina del archivo (quizá en vuelo)."""
     print(f"credenciales.json es de la máquina {del_archivo!r} y pediste rotar {pedida!r}: al terminar, "
-          f"credenciales.json (y el próximo cred.bin) serán de {pedida!r}")
+          f"credenciales.json (y el próximo cred.bin) serán de {pedida!r}. El cred.bin actual (de {del_archivo!r}) "
+          f"se borra; la contraseña de {del_archivo!r} no se pierde: queda en credenciales.json, en "
+          f"'maq_pass_anteriores', y 'recuperar --maquina {del_archivo}' la vuelve a usar")
     respuesta = getattr(args, "confirmar_maquina", None)
     if respuesta is None:
         try:
@@ -233,6 +237,16 @@ def rotar(args):
         guardar(datos)
         sys.exit(f"No existe la máquina {nombre!r} en la base {base_nombre!r}: no se cambió nada")
     anterior = datos.get("maquina")
+    if anterior and anterior != nombre and datos.get("maq_pass"):
+        #Nota R10: rotar otra máquina sobre el archivo de "anterior" ya no pierde la contraseña de "anterior" (ese
+        #dron sigue entrando con ella; sin guardarla, regrabarlo exigía rotarla)
+        anteriores = datos.get("maq_pass_anteriores") if isinstance(datos.get("maq_pass_anteriores"), dict) else {}
+        anteriores[anterior] = datos["maq_pass"]
+        datos["maq_pass_anteriores"] = anteriores
+    if isinstance(datos.get("maq_pass_anteriores"), dict):
+        datos["maq_pass_anteriores"].pop(nombre, None)      # la de esta máquina acaba de cambiar
+        if not datos["maq_pass_anteriores"]:
+            datos.pop("maq_pass_anteriores")
     datos["maquina"] = nombre
     datos["maq_pass"] = nueva
     datos.pop("maq_pass_pendiente", None)
@@ -244,6 +258,9 @@ def rotar(args):
     if anterior and anterior != nombre:
         print(f"credenciales.json ahora es de {nombre!r} (antes {anterior!r}): el firmware de ese dron debe tener "
               f"CONFIG_DRON_MACHINE_NAME={nombre}.")
+        if anterior in datos.get("maq_pass_anteriores", {}):
+            print(f"La contraseña de {anterior!r} quedó guardada en 'maq_pass_anteriores' de {archivo()}; para volver "
+                  f"a generar su cred.bin: 'recuperar --maquina {anterior}'.")
     print("Siguiente paso: 'generar' y luego 'grabar COMx' (el cred.bin anterior se borró: llevaba la contraseña vieja).")
 
 
@@ -272,6 +289,32 @@ def descartar_pendiente(args):
     print(f"Rotación pendiente de {nombre!r} descartada. credenciales.json conserva su maq_pass anterior.")
 
 
+def recuperar(args):
+    """Vuelve a poner en credenciales.json una máquina guardada en 'maq_pass_anteriores' (nota R10: rotar --maquina X
+    sobre el archivo de Y ya no pierde la contraseña de Y). La máquina actual pasa a 'maq_pass_anteriores' y cred.bin
+    se borra (era de la otra máquina). No toca la base."""
+    datos = leer()
+    if datos.get("rotacion_pendiente"):
+        sys.exit(f"No se cambió nada. {aviso_pendiente(datos['rotacion_pendiente'])}")
+    anteriores = datos.get("maq_pass_anteriores") if isinstance(datos.get("maq_pass_anteriores"), dict) else {}
+    nombre = args.maquina
+    if nombre not in anteriores or not isinstance(anteriores[nombre], str):
+        sys.exit(f"No hay contraseña guardada de {nombre!r}; guardadas: {sorted(anteriores)}")
+    actual = datos.get("maquina")
+    if actual and datos.get("maq_pass") and actual != nombre:
+        anteriores[actual] = datos["maq_pass"]
+    datos["maquina"], datos["maq_pass"] = nombre, anteriores.pop(nombre)
+    if anteriores:
+        datos["maq_pass_anteriores"] = anteriores
+    else:
+        datos.pop("maq_pass_anteriores", None)
+    guardar(datos)
+    borrar_binario()
+    print(f"credenciales.json vuelve a ser de {nombre!r}" + (f" ({actual!r} quedó en 'maq_pass_anteriores')"
+                                                             if actual and actual != nombre else "")
+          + ". Siguiente paso: 'generar' y luego 'grabar COMx'.")
+
+
 def generar(_):
     datos = leer()
     if datos.get("rotacion_pendiente"):
@@ -280,7 +323,11 @@ def generar(_):
     if faltan:
         sys.exit(f"Faltan en {archivo()}: {faltan}")
     borrar_binario()            # si la generación falla a medias no queda un cred.bin con otra huella
-    with tempfile.TemporaryDirectory() as tmp:
+    #R10A-04: la carpeta temporal va DENTRO de la carpeta privada: os.replace no cruza volúmenes y SAMATI_CRED_DIR
+    #puede estar en una USB o en un recurso de red (antes: WinError 17 y nunca se podía generar). Además el CSV con
+    #las contraseñas ya no pasa por %TEMP%
+    PRIVADO.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".generar_", dir=PRIVADO) as tmp:
         ruta = Path(tmp) / "cred.csv"
         salida = Path(tmp) / "cred.bin"
         with ruta.open("w", newline="", encoding="utf-8") as f:
@@ -333,6 +380,9 @@ def main():
     d = sub.add_parser("descartar-pendiente")
     d.add_argument("--confirmar", metavar="MAQUINA", help="confirma sin preguntar: el nombre de la máquina pendiente")
     d.set_defaults(f=descartar_pendiente)
+    rec = sub.add_parser("recuperar")
+    rec.add_argument("--maquina", required=True, help="máquina guardada en 'maq_pass_anteriores'")
+    rec.set_defaults(f=recuperar)
     sub.add_parser("generar").set_defaults(f=generar)
     g = sub.add_parser("grabar")
     g.add_argument("puerto")

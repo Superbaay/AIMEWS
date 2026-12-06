@@ -211,8 +211,9 @@ def test_r9a04_regresion_rol_confirmado_si_manda_regresar_casa(cliente, db, monk
 
 
 # ============================================================ R9A-09: "pid" del dron
+#El primer caso (alabeo válido + "__proto__") ya no se tira entero desde R10A-03: se reenvía solo alabeo
+#(test_auditoria_r10.py::test_r10a_03_eje_desconocido_se_quita_y_el_resto_llega)
 @pytest.mark.parametrize("pid", [
-    '{"alabeo":{"kp":1,"ki":0,"kd":0},"__proto__":{"kp":4.5,"ki":3,"kd":0.25}}',
     '{"constructor":{"kp":1,"ki":0,"kd":0}}',
     '{"prototype":{"kp":1,"ki":0,"kd":0}}',
     '{"eje_raro":{"kp":1,"ki":0,"kd":0}}',
