@@ -399,6 +399,40 @@ static void prueba_orbita(void)
     REVISAR(emax < 5.0f);
 }
 
+/* R8F-01: flotar inclinado contra el viento (alabeo 8°) girando lento la cámara (guiñada 6 °/s), con un
+ * sesgo de 1 °/s que aparece tras armar: |f| ≈ 1 g (no es un giro coordinado), así que el acelerómetro
+ * debe seguir corrigiendo (y aprendiendo el sesgo). */
+static void prueba_viento_guinada_lenta(void)
+{
+    estimador_t e;
+    estimador_iniciar(&e, NULL);
+    const float fi = 8.0f, psi_p = 6.0f;
+    float emax = 0.0f;
+    for (int i = 0; i < 70000; i++) {
+        float t = (float)i * DT;
+        bool quieto = t < 10.0f;
+        muestra_imu_t m;
+        if (quieto) {
+            m.acel_g = gravedad_frd(0.0f, 0.0f, 1.0f);
+            m.giro_dps = (vec3_t){ 0.3f * lcg_uniforme(), 0.0f, 0.0f };
+        } else {
+            /* inclinado por el viento, sin aceleración: f = gravedad vista con fi (|f| = 1 g) */
+            m.acel_g = gravedad_frd(fi, 0.0f, 1.0f);
+            m.giro_dps = (vec3_t){ 1.0f + 0.3f * lcg_uniforme(), psi_p * sinf(fi * G2R), psi_p * cosf(fi * G2R) };
+        }
+        estimador_paso(&e, &m, DT);
+        if (t > 40.0f) {
+            actitud_t s;
+            estimador_kalman(&e, &s);
+            float err = fabsf(s.alabeo - (quieto ? 0.0f : fi));
+            if (err > emax) emax = err;
+        }
+    }
+    printf("  viento 8° + guiñada 6 °/s + sesgo 1 °/s: error máx (t > 40 s) %.2f°, órbita=%d\n", (double)emax, (int)e.orbita);
+    REVISAR(!e.orbita);
+    REVISAR(emax < 3.0f);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) {
@@ -417,6 +451,7 @@ int main(int argc, char **argv)
     CORRER(prueba_nan);
     CORRER(prueba_ajuste_valido);
     CORRER(prueba_orbita);
+    CORRER(prueba_viento_guinada_lenta);
     if (archivo_csv) fclose(archivo_csv);
     return resultado_pruebas();
 }

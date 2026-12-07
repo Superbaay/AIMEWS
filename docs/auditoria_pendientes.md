@@ -42,6 +42,19 @@ lanzador_aimews/pruebas_lanzador.py (r10a07_*).
 - ~~R7F-07..10 BAJO~~ RESUELTOS: |f| de referencia aprendido quieto, NaN/Inf descartados y contados, "from" vacío y modo
   encolado en el aviso de abortar ajeno, rangos NVS del Kalman (ajustes_guardar_kalman quitada, blob viejo aceptado).
 
+## Firmware real (R8, enbedded/Dron) — corregido en la ronda R8
+- ~~R8F-01 MEDIO: la compuerta de órbita del Kalman también actuaba flotando inclinado con guiñada lenta.~~ RESUELTO: exige la
+  firma del giro coordinado (|f| ≥ 1 + 0.5·(1/cos − 1)) y en vez de apagar la corrección infla R x1000. K13 3.2°, K14 3.0°,
+  K15 4.13° (r7bak 4.12°), K16 6.3°, K9 6.5° (r7bak 13.2°).
+- ~~R8F-02 MEDIO: el freno con LiDAR se engañaba con follaje intermitente.~~ RESUELTO: rechaza saltos (> 0.3 m o > 15 m/s),
+  pide 5 lecturas coherentes y nunca pasa del acelerador inicial de la bajada fija.
+- ~~R8F-03 MEDIO: sin tramo quieto con baro, la bajada partía de la media del piloto sin proyectar.~~ RESUELTO: media
+  proyectada (cos φ·cos θ) llevada siempre.
+- ~~R8F-04 BAJO: aterrizar armado no borraba la marca de despegue; sin histéresis.~~ RESUELTO: un toque + apoyo (o LiDAR en el
+  suelo) la borra; desarme en tierra tras 1 s sin baro sano y en ralentí, acelerador limitado bajo el despegue mientras tanto.
+- ~~R8F-05 BAJO: baro intermitente.~~ RESUELTO: > 30 % del tiempo sin dato (media 10 s) = caído hasta desarmar.
+- Pendiente con hardware: medir el toque real sin baro y el Kalman en órbitas con un registro de vuelo.
+
 ## En la placa (por USB)
 1. `idf.py -p COMx flash` y `python enbedded/tools/credenciales_dron.py grabar COMx` (la clave de la máquina ya se rotó).
 2. Prueba sin hélices: failsafe, vibración por eje, baro; registro de vuelo para el Kalman.

@@ -162,6 +162,8 @@ typedef struct {
  * con ráfagas: no se hace.) */
 #define KALMAN_ORBITA_R_DPS     5.0f
 #define KALMAN_ORBITA_INCL      5.0f
+#define KALMAN_ORBITA_FIRMA     0.50f    /* R8F-01: |f|/|f quieto| >= 1 + esto x (1/(cos φ cos θ) - 1) */
+#define KALMAN_ORBITA_R_X       1000.0f  /* R8F-01: R x esto en órbita (no se apaga la corrección) */
 #define KALMAN_SESGO_LISTO_S    3.0f    /* quieto este tiempo (al armar) antes de que valga lo anterior */
 /* R7F-07: |f| de referencia (escala real del chip) = media lenta de |f| quieto (giro filtrado bajo y
  * |f| cerca de la referencia): un error de escala de ±4 % no deja la R adaptativa alta en reposo. */

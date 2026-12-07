@@ -63,6 +63,13 @@ target_include_directories(test_failsafe_r7 PRIVATE ../main ../components/contro
 target_compile_options(test_failsafe_r7 PRIVATE -Wall -Wextra -Werror -Wdouble-promotion)
 target_link_libraries(test_failsafe_r7 PRIVATE m)
 
+# Auditoría R8 (R8F-02/03/04/05): follaje bajo el LiDAR, baro que muere en subida continua, aterrizar
+# armado, baro intermitente.
+add_executable(test_failsafe_r8 test_failsafe_r8.c ../main/armado.c)
+target_include_directories(test_failsafe_r8 PRIVATE ../main ../components/control/include)
+target_compile_options(test_failsafe_r8 PRIVATE -Wall -Wextra -Werror -Wdouble-promotion)
+target_link_libraries(test_failsafe_r8 PRIVATE m)
+
 # tarea_vuelo.c REAL (se incluye) con stubs de IMU/ESC/cola/sensores: auditoría R2 (R2F-02/03/06/07).
 add_executable(test_tarea_vuelo test_tarea_vuelo.c ../main/armado.c
     ../components/control/actitud.c ../components/control/banco.c ../components/control/controlador.c
@@ -81,3 +88,4 @@ add_test(NAME failsafe_r4 COMMAND test_failsafe_r4)
 add_test(NAME failsafe_r5 COMMAND test_failsafe_r5)
 add_test(NAME failsafe_r6 COMMAND test_failsafe_r6)
 add_test(NAME failsafe_r7 COMMAND test_failsafe_r7)
+add_test(NAME failsafe_r8 COMMAND test_failsafe_r8)

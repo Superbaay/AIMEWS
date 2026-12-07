@@ -89,14 +89,25 @@ typedef struct {
 /* R7F-05: una falla corta del baro en un failsafe con baro no lo pasa a la bajada fija: se mantiene
  * el acelerador (sin subir) hasta FS_BARO_GRACIA_S; si vuelve, sigue el lazo con baro. */
 #define FS_BARO_GRACIA_S        1.5f
+/* R8F-05: baro intermitente: más de FS_BARO_INTERMITENTE_FRAC del tiempo sin dato (media de
+ * FS_BARO_INTERMITENTE_TAU_S, en el aire) = caído hasta desarmar. */
+#define FS_BARO_INTERMITENTE_TAU_S 10.0f
+#define FS_BARO_INTERMITENTE_FRAC  0.3f
 /* R7F-04: sin baro, con el LiDAR viendo el suelo acercarse rápido (< FS_SB_LIDAR_M y bajando más rápido
- * que FS_SB_LIDAR_VEL_MS), se frena con la velocidad del LiDAR hasta FS_MAX_SOBRE_FLOTAR x el flotar:
+ * que FS_SB_LIDAR_VEL_MS), se frena con la velocidad del LiDAR hasta el acelerador inicial de la bajada (R8F-02):
  * solo mientras el suelo se acerca (no puede subir: al dejar de bajar el freno se apaga). */
-#define FS_SB_LIDAR_M 8.0f
-#define FS_SB_LIDAR_VEL_MS 0.60f
-#define FS_SB_LIDAR_OBJ_MS 0.30f
+#define FS_SB_LIDAR_M           8.0f
+#define FS_SB_LIDAR_VEL_MS      0.60f
+#define FS_SB_LIDAR_OBJ_MS      0.30f
 #define FS_TAU_VZ_LIDAR_S       0.1f
-#define FS_SB_LIDAR_KP 3.0f    /* x la ganancia del lazo con baro (frenar en pocos metros) */
+#define FS_SB_LIDAR_KP          3.0f    /* x la ganancia del lazo con baro (frenar en pocos metros) */
+/* R8F-02: lecturas del LiDAR que no puede dar un dron (follaje que entra y sale, un techo): un salto de
+ * más de FS_SB_LIDAR_SALTO_M entre lecturas o más de FS_SB_LIDAR_VMAX_MS reinicia la referencia; hacen
+ * falta FS_SB_LIDAR_COH lecturas coherentes seguidas para frenar. El freno nunca pasa del acelerador
+ * con que arrancó la bajada fija (sigue siendo monótono respecto de ese techo). */
+#define FS_SB_LIDAR_SALTO_M     0.3f
+#define FS_SB_LIDAR_VMAX_MS     15.0f
+#define FS_SB_LIDAR_COH         5u
 
 /* Acelerómetro: fuerza específica vertical filtrada. En el aire mide empuje/peso (+ arrastre);
  * APOYADO mide 1 g aunque el empuje baje. Eso es la base de la "sonda de suelo" (R3F-01). */
@@ -266,6 +277,11 @@ typedef struct {
     float fs_sin_baro_s;        /* R7F-05: tiempo sin baro dentro de un failsafe que lo tenía */
     bool fs_baro_visto;         /* R7F-05: este failsafe tuvo baro sano */
     float flotar_proy, t_proy_s;/* R7F-03: acelerador del piloto proyectado (cos φ cos θ) con el baro quieto */
+    float u_proy_f;             /* R8F-03: media del acelerador del piloto proyectado, SIEMPRE (con o sin baro) */
+    float lidar_dt;             /* R8F-02: tiempo desde la última lectura distinta del LiDAR */
+    uint32_t lidar_coh;         /* R8F-02: lecturas seguidas coherentes (sin saltos imposibles) */
+    bool toque_visto;           /* R8F-04: hubo un toque (pico > FS_TOQUE_G) desde el despegue */
+    float baro_muerto_ema;      /* R8F-05: fracción del tiempo sin baro (media de FS_BARO_INTERMITENTE_TAU_S) */
     float lidar_prev, vz_lidar; /* R7F-04: velocidad del LiDAR (NaN prev = sin dato) */
     /* detección de tierra en ARMADO (R2F-06, R3F-08) */
     float tierra_s, tierra_alt_ref;

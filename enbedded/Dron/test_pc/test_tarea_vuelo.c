@@ -221,9 +221,11 @@ int main(void)
         sens.baro.altura_m = 0.21f; pasos(20);
         encolar(cmd(CMD_ARMAR)); pasos(20);
         int armo = v.arm.estado == VUELO_ARMADO;
-        sens.baro.listo = false; pasos(30);
-        REVISA(armo && v.arm.estado == VUELO_DESARMADO && strstr(v.motivo, "sin barometro") != NULL,
-               "R7F-02: el baro se cae armado en tierra: desarma ('%s')", v.motivo);
+        sens.baro.listo = false; pasos(500);
+        int sigue = v.arm.estado == VUELO_ARMADO;   /* R8F-04: histéresis de 1 s */
+        pasos(700);
+        REVISA(armo && sigue && v.arm.estado == VUELO_DESARMADO && strstr(v.motivo, "sin barometro") != NULL,
+               "R7F-02/R8F-04: el baro se cae armado en tierra: a los 0.5 s sigue armado (%d), al 1.2 s desarma ('%s')", sigue, v.motivo);
     }
     /* R7F-01: baro "congelado con ruido" (+-1 mm, nunca repite exacto) 2.5 s: no arma. */
     iniciar();

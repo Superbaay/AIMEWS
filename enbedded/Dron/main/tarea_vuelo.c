@@ -88,6 +88,8 @@ static const char *TAG = "vuelo";
 #define VIGIA_ESC_MS            100     /* sin escribir los ESC con un motor girando -> corte */
 #define CADA_MS_SENSORES        10      /* barómetro/LiDAR para el failsafe: 100 Hz sobra (publican a 10/100 Hz) */
 #define BARO_TRABADO_MS         1000u   /* misma lectura exacta este tiempo: barómetro trabado (R6, armar) */
+#define BARO_TIERRA_MS          1000u   /* R8F-04: baro no sano este tiempo, armado en tierra -> desarma */
+#define ACELERADOR_DESPEGUE     0.15f   /* el mismo umbral de armado.c para "despegó" */
 
 static const orientacion_imu_t ORIENTACION = ORIENTACION_IMU_SAMATI_V1M;   /* calibrado 3-dic (antes GY521_ARRIBA) */
 
@@ -139,6 +141,7 @@ typedef struct {
     float baro_previo;                  /* R6: última altura leída, para ver si el baro está trabado */
     uint32_t baro_igual_ms;             /* R6: ms con la misma lectura exacta */
     baro_vigia_t baro_vigia;            /* R7F-01: congelado con ruido (rango de 2 s < 4 mm) */
+    uint32_t baro_malo_ms;              /* R8F-04: ms seguidos sin baro sano, armado en tierra */
 
     /* lectura del IMU */
     int temp_ref;
@@ -566,7 +569,16 @@ static void paso_de_vuelo(int64_t ahora_us)
 
     /* R7F-02: armado en tierra en modo vuelo (aún no despegó), el barómetro tiene que SEGUIR sano:
      * si se cae entre el armar y el despegue, se desarma (no despega sin altura observable). */
-    if (v.arm.estado == VUELO_ARMADO && v.arm.modo == MODO_VUELO && !v.arm.despego && !baro_sano()) {
+    /* R8F-04: con histéresis (BARO_TIERRA_MS seguido) y solo con el acelerador en ralentí: una falta
+     * corta del dato (> 300 ms) ya no desarma, y nunca mientras el piloto da acelerador. */
+    if (v.arm.estado == VUELO_ARMADO && v.arm.modo == MODO_VUELO && !v.arm.despego && !baro_sano() &&
+        v.acelerador < ACELERADOR_DESPEGUE) {
+        if (v.baro_malo_ms < 0xFFFF0000u) v.baro_malo_ms++;
+    } else {
+        v.baro_malo_ms = 0;
+    }
+    if (v.baro_malo_ms >= BARO_TIERRA_MS) {
+        v.baro_malo_ms = 0;
         armado_desarmar(&v.arm, "sin barometro: desarmado en tierra");
         sincronizar_armado(true);
         llenar_entradas(&e);
@@ -595,6 +607,10 @@ static void paso_de_vuelo(int64_t ahora_us)
         float palanca = vigente ? v.enlace.palancas.potencia : 0.0f;
         /* En banco, tope por debajo de flotar (L6-05). */
         v.acelerador = armado_limitar_acelerador(&v.arm, acelerador_actualizar(v.acelerador, palanca, LAZO_DT_S));
+        /* R8F-04: en tierra (sin despegar, o aterrizado armado) y sin baro sano no pasa del umbral de
+         * despegue mientras corre la histéresis: no vuelve a despegar sin altura observable. */
+        if (v.arm.modo == MODO_VUELO && !v.arm.despego && !baro_sano() && v.acelerador > ACELERADOR_DESPEGUE - 0.01f)
+            v.acelerador = ACELERADOR_DESPEGUE - 0.01f;
         acel_usar = v.acelerador;
     } else if (v.arm.estado == VUELO_FAILSAFE) {
         v.acelerador = acel_usar;   /* el descenso del armado */

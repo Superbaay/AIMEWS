@@ -292,11 +292,23 @@ void estimador_paso(estimador_t *e, const muestra_imu_t *m, float dt)
         /* R7F-06: giro COORDINADO sostenido (guiñada sostenida con el dron inclinado: órbita): ahí el
          * acelerómetro apunta al eje del cuerpo y "ve" nivelado; no se corrige (ni el ángulo ni el
          * sesgo): manda el giro con Euler. Fuera de la órbita (ráfagas, maniobras) sigue igual. */
-        const bool orbita = e->guinada_lp > KALMAN_ORBITA_R_DPS && e->sesgo_listo &&
-                            (fabsf(e->alabeo.angulo) > KALMAN_ORBITA_INCL || fabsf(e->cabeceo.angulo) > KALMAN_ORBITA_INCL);
-        const bool corregir = confiable && !orbita;
-        kalman_paso(&e->alabeo, &aj, dfi + e->alabeo.sesgo, alabeo_acel, corregir, dt);
-        kalman_paso(&e->cabeceo, &aj, dth + e->cabeceo.sesgo, cabeceo_acel, corregir, dt);
+        /* R8F-01: además, la FIRMA del giro coordinado: el empuje sostiene peso + centrípeta, así que
+         * |f| ≈ |f quieto| / (cos φ cos θ). Flotando inclinado contra el viento (girando lento la
+         * cámara) |f| ≈ 1 g y el acelerómetro SÍ apunta bien: ahí no hay compuerta. Y no se apaga la
+         * corrección: se infla R (x KALMAN_ORBITA_R_X), así el sesgo sigue siendo observable. */
+        bool orbita = false;
+        if (e->guinada_lp > KALMAN_ORBITA_R_DPS && e->sesgo_listo &&
+            (fabsf(e->alabeo.angulo) > KALMAN_ORBITA_INCL || fabsf(e->cabeceo.angulo) > KALMAN_ORBITA_INCL)) {
+            float cc = cosf(fi) * cosf(th);
+            float fm_o = sqrtf(e->f_lp.x * e->f_lp.x + e->f_lp.y * e->f_lp.y + e->f_lp.z * e->f_lp.z) / e->g_ref;
+            float esperado = cc > 0.2f ? 1.0f / cc : 5.0f;
+            orbita = isfinite(fm_o) && fm_o >= 1.0f + KALMAN_ORBITA_FIRMA * (esperado - 1.0f);
+        }
+        kalman_ajuste_t ajo = aj;
+        if (orbita) ajo.r_medida *= KALMAN_ORBITA_R_X;
+        e->orbita = orbita;
+        kalman_paso(&e->alabeo, &ajo, dfi + e->alabeo.sesgo, alabeo_acel, confiable, dt);
+        kalman_paso(&e->cabeceo, &ajo, dth + e->cabeceo.sesgo, cabeceo_acel, confiable, dt);
     }
 
     /* 2) Complementario, igual que tarea_imu.c pero en FRD. La mezcla se escribe

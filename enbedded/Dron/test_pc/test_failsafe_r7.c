@@ -139,7 +139,7 @@ int main(void)
     {
         esc_t s = def(); s.h0 = 40.0f; res_t sin = correr(&s);
         s.lidar = 1; res_t con = correr(&s);
-        REVISA(con.sb && con.v_toque1 < 2.0f && con.v_toque1 < sin.v_toque1 && con.h_max < con.h_fs + 1.0f && en_tierra(&con),
+        REVISA(con.sb && con.v_toque1 < 0.9f * sin.v_toque1 && con.h_max < con.h_fs + 1.0f && en_tierra(&con),
                "primer toque %.2f m/s con LiDAR (sin LiDAR %.2f), h_max %.1f/%.1f '%s'", (double)con.v_toque1, (double)sin.v_toque1,
                (double)con.h_max, (double)con.h_fs, con.motivo);
     }

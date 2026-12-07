@@ -83,6 +83,11 @@ static void limpiar_vuelo(armado_t *a)
     a->flotar_proy = a->t_proy_s = 0.0f;
     a->lidar_prev = NAN;
     a->vz_lidar = 0.0f;
+    a->u_proy_f = 0.0f;
+    a->lidar_dt = 0.0f;
+    a->lidar_coh = 0;
+    a->baro_muerto_ema = 0.0f;
+    a->toque_visto = false;
     a->fs_sb = false;
     a->fs_sb_u0 = a->fs_sb_u = 0.0f;
     a->baro_ok = false;
@@ -360,11 +365,15 @@ static bool entrar_failsafe(armado_t *a, const entradas_armado_t *e, const char 
          * más: tomarlo tal cual podía dejar la bajada fija sobre el flotar real). */
         a->fs_flotar_med = a->fs_ref;
         if (a->t_proy_s >= 1.0f && a->flotar_proy > 0.0f && a->flotar_proy < a->fs_flotar_med) a->fs_flotar_med = a->flotar_proy;
+        /* R8F-03: la media proyectada que se lleva siempre (sin depender del baro). */
+        if (a->t_vuelo_s >= FS_PILOTO_MIN_S && a->u_proy_f > 0.05f && a->u_proy_f < a->fs_flotar_med) a->fs_flotar_med = a->u_proy_f;
     }
     a->fs_sin_baro_s = 0.0f;
     a->fs_baro_visto = a->baro_ok;
     a->lidar_prev = NAN;
     a->vz_lidar = 0.0f;
+    a->lidar_dt = 0.0f;
+    a->lidar_coh = 0;
     if (a->fs_retencion && a->t_ref_aire_s >= FS_PILOTO_MIN_S && a->ref_aire > 0.0f) {
         /* R5F-01/04: el "1 g en vuelo" ya se midió volando: no hace falta retención. */
         const float c = cero_acel(a);
@@ -605,13 +614,32 @@ static float paso_failsafe(armado_t *a, const entradas_armado_t *e, float dt_s)
     if (!a->fs_sonda) a->fs_t_sin_sonda_s += dt_s;
 
     /* R7F-04: velocidad vertical del LiDAR (frena sin baro cerca del suelo). */
-    if (lidar && isfinite(a->lidar_prev)) {
-        float vl = (e->suelo_m - a->lidar_prev) / dt_s;
-        if (isfinite(vl)) a->vz_lidar += (vl - a->vz_lidar) * (dt_s / (FS_TAU_VZ_LIDAR_S + dt_s));
-    } else if (!lidar) {
+    /* R8F-02: solo con lecturas NUEVAS (el LiDAR da 100 Hz) y descartando saltos imposibles (follaje,
+     * un techo que aparece): un salto reinicia la referencia y pide FS_SB_LIDAR_COH lecturas
+     * coherentes antes de volver a frenar. */
+    if (!lidar) {
         a->vz_lidar = 0.0f;
+        a->lidar_prev = NAN;
+        a->lidar_coh = 0;
+    } else if (!isfinite(a->lidar_prev)) {
+        a->lidar_prev = e->suelo_m;
+        a->lidar_dt = 0.0f;
+        a->lidar_coh = 0;
+    } else {
+        a->lidar_dt += dt_s;
+        if (e->suelo_m != a->lidar_prev) {
+            float d = e->suelo_m - a->lidar_prev;
+            float vl = d / a->lidar_dt;
+            if (fabsf(d) > FS_SB_LIDAR_SALTO_M || !isfinite(vl) || fabsf(vl) > FS_SB_LIDAR_VMAX_MS) {
+                a->lidar_coh = 0;   /* salto imposible: nueva referencia, sin tocar vz_lidar */
+            } else {
+                a->vz_lidar += (vl - a->vz_lidar) * (a->lidar_dt / (FS_TAU_VZ_LIDAR_S + a->lidar_dt));
+                if (a->lidar_coh < 1000u) a->lidar_coh++;
+            }
+            a->lidar_prev = e->suelo_m;
+            a->lidar_dt = 0.0f;
+        }
     }
-    a->lidar_prev = lidar ? e->suelo_m : NAN;
     /* R7F-05: tiempo sin baro dentro de un failsafe que lo tenía (gracia antes de la bajada fija). */
     if (a->baro_ok) {
         a->fs_sin_baro_s = 0.0f;
@@ -685,10 +713,11 @@ static float paso_failsafe(armado_t *a, const entradas_armado_t *e, float dt_s)
         a->fs_integral = acel;
         /* R7F-04: el LiDAR ve el suelo acercarse rápido: se frena con SU velocidad (no con una
          * estimación): solo mientras baja más rápido que FS_SB_LIDAR_VEL_MS, así no puede subir. */
-        if (lidar && e->suelo_m < FS_SB_LIDAR_M && a->vz_lidar < -FS_SB_LIDAR_VEL_MS && !a->fs_sonda && !a->fs_contacto) {
+        if (lidar && e->suelo_m < FS_SB_LIDAR_M && a->lidar_coh >= FS_SB_LIDAR_COH && a->vz_lidar < -FS_SB_LIDAR_VEL_MS &&
+            !a->fs_sonda && !a->fs_contacto) {
             float kpl = FS_SB_LIDAR_KP * a->fs_ref / (FS_G * FS_TAU_LAZO_S);
             float u_fr = a->fs_sb_u + kpl * (-FS_SB_LIDAR_OBJ_MS - a->vz_lidar);
-            float tope_l = FS_MAX_SOBRE_FLOTAR * a->fs_ref;
+            float tope_l = a->fs_sb_u0;   /* R8F-02: nunca sobre el acelerador inicial de la bajada */
             if (u_fr > tope_l) u_fr = tope_l;
             if (u_fr > acel) acel = u_fr;
         }
@@ -842,6 +871,14 @@ static void estimar_vertical(armado_t *a, const entradas_armado_t *e, float dt_s
     }
     /* R7F-01: congelado CON ruido (rango de 2 s < 4 mm): armado, queda caído hasta desarmar. */
     if (baro_vigia_paso(&a->baro_vigia, baro, e->altura_m, dt_s) && a->estado != VUELO_DESARMADO) a->baro_falso = true;
+    /* R8F-05: baro intermitente: fracción del tiempo sin dato (media de FS_BARO_INTERMITENTE_TAU_S) en el
+     * aire; si pasa de FS_BARO_INTERMITENTE_FRAC, caído hasta desarmar (la gracia de R7F-05 nunca
+     * vencía y el lazo se reiniciaba en cada vuelta). */
+    if (a->estado != VUELO_DESARMADO && a->despego) {
+        float muerto = (baro && a->baro_igual_s < FS_BARO_CONGELADO_S) ? 0.0f : 1.0f;
+        a->baro_muerto_ema += (muerto - a->baro_muerto_ema) * (dt_s / (FS_BARO_INTERMITENTE_TAU_S + dt_s));
+        if (a->baro_muerto_ema > FS_BARO_INTERMITENTE_FRAC) a->baro_falso = true;
+    }
     a->baro_ok = baro && a->baro_igual_s < FS_BARO_CONGELADO_S && !a->baro_falso;
 
     /* Velocidad SOLO del barómetro (la usa la sonda: no depende del acelerómetro). */
@@ -925,6 +962,11 @@ static void detectar_tierra(armado_t *a, const entradas_armado_t *e, float dt_s)
         if (a->tierra_s >= TIERRA_ARMADO_S) {
             a->en_vuelo = false;
             a->tierra_s = 0.0f;
+            /* R8F-04: aterrizó armado con evidencia física (un toque visto en el acelerómetro y apoyo
+             * quieto después, o LiDAR en el suelo): se borra la marca de despegue, así R7F-02 vuelve a
+             * pedir el baro sano antes de otro despegue. Sin toque (podría ser la terminal en el aire,
+             * R3F-08) o con solo el baro como evidencia, no. */
+            if ((acel_tierra && a->toque_visto) || (lidar && e->suelo_m < a->ajustes.suelo_lidar_m)) a->despego = false;
         }
     } else {
         a->tierra_s = 0.0f;
@@ -962,7 +1004,12 @@ float armado_paso(armado_t *a, const entradas_armado_t *e, float dt_s)
 
     /* ¿Despegó? Con menos de CONTROL_ACELERADOR_MIN_INTEGRAL (0.15) ningún dron sensato
      * sale del suelo: por debajo, un failsafe no tiene nada que aterrizar. */
-    if (a->estado == VUELO_ARMADO && e->acelerador >= 0.15f) a->en_vuelo = a->despego = true;
+    if (a->estado == VUELO_ARMADO && e->acelerador >= 0.15f) {
+        if (!a->despego) a->toque_visto = false;
+        a->en_vuelo = a->despego = true;
+    }
+    /* R8F-04: un toque (pico de la vertical) en el aire tras despegar: evidencia de aterrizaje. */
+    if (a->estado == VUELO_ARMADO && a->despego && a->acel_f_ini && a->acel_f > FS_TOQUE_G * cero_acel(a)) a->toque_visto = true;
     /* R5F-01: solo con palancas frescas (con el enlace atrasado el dron ya se nivela y acelera). */
     const bool fresco = e->enlace_autorizado && e->ms_sin_control < FS_REF_FRESCO_MS;
     if (a->estado == VUELO_ARMADO && a->en_vuelo && fresco) {
@@ -970,6 +1017,14 @@ float armado_paso(armado_t *a, const entradas_armado_t *e, float dt_s)
         float u = acotar(e->acelerador, 0.0f, 1.0f);
         if (a->t_vuelo_s <= 0.0f) a->u_piloto_f = u;
         else a->u_piloto_f += (u - a->u_piloto_f) * (dt_s / (FS_TAU_PILOTO_S + dt_s));
+        /* R8F-03: y SIEMPRE (con o sin baro) la misma media proyectada en la vertical (cos φ cos θ del
+         * Kalman): en crucero el piloto lleva de más; la proyección no. */
+        if (isfinite(e->alabeo) && isfinite(e->cabeceo) && fabsf(e->alabeo) < 60.0f && fabsf(e->cabeceo) < 60.0f) {
+            const float d2r = 3.14159265f / 180.0f;
+            float up = u * cosf(e->alabeo * d2r) * cosf(e->cabeceo * d2r);
+            if (a->t_vuelo_s <= 0.0f) a->u_proy_f = up;
+            else a->u_proy_f += (up - a->u_proy_f) * (dt_s / (FS_TAU_PILOTO_S + dt_s));
+        }
         a->t_vuelo_s += dt_s;
     }
     estimar_vertical(a, e, dt_s);

@@ -47,6 +47,7 @@ typedef struct {
     float giro_lp;                      /* R6F-05: módulo del giro filtrado (giro sostenido) */
     float guinada_lp;                   /* R7F-06: |r| filtrado (~1 s): giro coordinado sostenido */
     float t_quieto_s;                   /* R7F-06: tiempo quieto acumulado (aprendiendo el sesgo) */
+    bool orbita;                        /* R8F-01: último paso en "giro coordinado" (diagnóstico) */
     bool sesgo_listo;                   /* R7F-06: ya estuvo quieto KALMAN_SESGO_LISTO_S: la órbita puede ignorar el acelerómetro */
     float factor_r;                     /* R6F-05: último factor de la R adaptativa (diagnóstico) */
     float g_ref;                        /* R7F-07: |f| quieto (escala del chip): el desvío se mide contra esto */
